@@ -9,6 +9,35 @@
 
 ---
 
+## `warp_diag.sh`: تونل حالا دلیلِ مرده‌بودنش را می‌گوید (۱۴۰۵/۰۹/۰۸ ه)
+
+<div dir="rtl">
+
+بعد از `--restart-warp` ربات سالم بالا آمد ولی مسیر مرده ماند:
+`greeting=ok`، `DC1 unreachable`، و direct برای هر پنج DC timeout. تا امروز
+تنها توصیهٔ ما «دوباره recreate کن» بود. در واقع سه خرابیِ متفاوت همان یک
+علامت را میدهند:
+
+| علامت | علت | درمان |
+|---|---|---|
+| `greeting=ok` ولی هیچ DC نه | warp-cli وصل نیست | `warp-cli connect` |
+| همان، با `registration missing` | ثبتِ دستگاه باطل شده | `registration new` + `connect` |
+| `status=Connected` ولی `warp!=on` | endpoint بلاک/غیرقابل‌دسترس | endpoint جایگزین (2408/500/…) |
+
+`tools/warp_diag.sh` این سه را از هم جدا میکند: حالتِ کانتینر و healthcheck،
+`status`/`registration show`/`settings`، و یک trace **از داخل همان SOCKS5**
+(`warp=on|off`) که تنها جوابِ صادق است. با `--repair` نردبان را می‌رود و بعد
+از هر پله دوباره اندازه می‌گیرد (connect → registration new → endpointهای
+جایگزین) و اگر همه شکست خورد صریح می‌گوید «WARP از این هاست بلاک است،
+بازسازیِ بیشتر فایده ندارد».
+
+`egress_supervisor.sh` هم rung 1 خودش را عمیق‌تر کرد: اول
+`warp_diag.sh --repair`، بعد `warp_heal.sh`.
+
+</div>
+
+---
+
 ## ریشهٔ دیپلویِ ناتمام: entrypoint بی‌پایان منتظرِ postgres می‌ماند (۱۴۰۵/۰۹/۰۸ د)
 
 <div dir="rtl">

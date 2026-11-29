@@ -185,7 +185,12 @@ fi
 if [ "$HUNG" = "1" ]; then
   say "rung 1 skipped: reconnecting a tunnel cannot help a container that cannot run python"
 else
-say "rung 1: reconnecting the WARP client in $WARP_C (no bot restart)"
+say "rung 1: repairing the WARP client in $WARP_C (no bot restart)"
+# warp_diag --repair is the deep rung: status, registration, connect, and — when
+# the default endpoint is blocked — the alternate endpoints. warp_heal then
+# re-checks the tunnel verdict from docker's own healthcheck.
+run 400 bash tools/warp_diag.sh --quiet --repair >>"logs/egress_rung1.log" 2>&1 \
+  || say "rung 1: warp_diag could not heal it (see logs/egress_rung1.log)"
 run 300 bash tools/warp_heal.sh --quiet >>"logs/egress_rung1.log" 2>&1 \
   || say "rung 1: warp_heal exited non-zero (see logs/egress_rung1.log)"
 sleep "${EGRESS_RUNG1_SETTLE_SECONDS:-12}"
