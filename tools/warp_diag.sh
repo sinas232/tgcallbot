@@ -81,6 +81,21 @@ if wexec 25 sh -c "command -v curl >/dev/null 2>&1"; then
 fi
 say "  3. trace via SOCKS5     : ${TRACE:-<no answer>}"
 
+# 3b. THE question that actually matters: does Telegram pass through that
+# proxy? On 2026-11-29 the trace said ip=104.28.207.215 colo=FRA warp=on while
+# every Telegram DC timed out and DC1 answered "unreachable" — WARP (MASQUE /
+# HTTP3 by default) carried general HTTPS and dropped MTProto. A verdict that
+# only asks cloudflare.com says "tunnel is fine" and sends the operator off to
+# recreate containers for nothing.
+TG_HTTPS="$(wexec 30 curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+              --socks5-hostname "$SOCKS" https://api.telegram.org/ 2>&1)"
+TG_DC="$(wexec 30 curl -sS -o /dev/null -w '%{http_code}' --max-time 10 -k \
+              --socks5 "$SOCKS" https://149.154.175.50:443/ 2>&1)"
+case "$TG_HTTPS" in 000|"") tg_http_ok=0 ;; *[!0-9]*) tg_http_ok=0 ;; *) tg_http_ok=1 ;; esac
+case "$TG_DC" in 000|"") tg_dc_ok=0 ;; *[!0-9]*) tg_dc_ok=0 ;; *) tg_dc_ok=1 ;; esac
+say "  3b. api.telegram.org    : $([ "$tg_http_ok" = 1 ] && echo "reachable (HTTP $TG_HTTPS)" || echo "FAILED ($TG_HTTPS)")"
+say "      DC1 443 via SOCKS5  : $([ "$tg_dc_ok" = 1 ] && echo "CONNECT ok" || echo "FAILED ($TG_DC)")"
+
 # ── 4. verdict ─────────────────────────────────────────────────────────────
 verdict=""
 case "$STATUS$REG" in
@@ -91,7 +106,14 @@ case "$STATUS$REG" in
 esac
 if [ -z "$verdict" ]; then
   case "$TRACE" in
-    *warp=on*) verdict="TUNNEL_UP" ;;
+    *warp=on*)
+      # Traffic leaves, but is it TELEGRAM's traffic? This is the distinction
+      # that cost an operator three recreates on 2026-11-29.
+      if [ "$tg_http_ok" = 1 ] || [ "$tg_dc_ok" = 1 ]; then
+        verdict="TUNNEL_UP"
+      else
+        verdict="WARP_DROPS_TELEGRAM"
+      fi ;;
     "")        verdict="UNKNOWN" ;;
     *)         verdict="TUNNEL_DOWN" ;;
   esac
@@ -116,6 +138,11 @@ case "$verdict" in
   TUNNEL_DOWN)
     say "VERDICT: warp-cli believes it is connected, but no traffic leaves (warp!=on)."
     say "  That is the endpoint being unreachable/blocked. cure: bash $0 --repair" ;;
+  WARP_DROPS_TELEGRAM)
+    say "VERDICT: WARP carries traffic (warp=on) but DROPS Telegram."
+    say "  General HTTPS works, every Telegram DC fails — the classic MASQUE /"
+    say "  HTTP3 behaviour. cure: bash $0 --repair   (it switches the tunnel"
+    say "  protocol to WireGuard first, which carries MTProto)" ;;
   *)
     say "VERDICT: could not measure. Read the three lines above." ;;
 esac
@@ -126,10 +153,28 @@ esac
 say ""
 say "=== repair ============================================================"
 probe_trace() {
-  TRACE="$(wexec 25 curl -s --max-time 12 --socks5-hostname "$SOCKS" \
-             'https://www.cloudflare.com/cdn-cgi/trace' 2>&1 | grep -E '^warp=' | tr '\n' ' ')"
-  case "$TRACE" in *warp=on*) return 0 ;; *) return 1 ;; esac
+  # Success = TELEGRAM answered through the proxy, not cloudflare. Anything
+  # weaker would declare victory over the exact fault we are fixing.
+  local code
+  code="$(wexec 25 curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+            --socks5-hostname "$SOCKS" https://api.telegram.org/ 2>&1)"
+  case "$code" in 000|""|*[!0-9]*) return 1 ;; *) TRACE="api.telegram.org HTTP $code"; return 0 ;; esac
 }
+
+if [ "$verdict" = "WARP_DROPS_TELEGRAM" ]; then
+  say "  step 1: tunnel protocol -> WireGuard (MASQUE/HTTP3 drops MTProto)"
+  wexec 40 warp-cli --accept-tos tunnel protocol set WireGuard 2>&1 | tail -n 2 | sed 's/^/    /'
+  wexec 40 warp-cli --accept-tos disconnect >/dev/null 2>&1
+  sleep 2
+  wexec 40 warp-cli --accept-tos connect >/dev/null 2>&1
+  sleep "$SETTLE"
+  if probe_trace; then
+    say "  HEALED with WireGuard: ${TRACE}"
+    say "  (make it stick: warp-cli --accept-tos tunnel protocol set WireGuard)"
+    exit 0
+  fi
+  say "  WireGuard did not help either — trying alternate endpoints"
+fi
 
 if [ "$verdict" = "NO_REGISTRATION" ]; then
   say "  step 1: registration new"

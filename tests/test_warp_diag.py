@@ -37,6 +37,10 @@ FAKE_DOCKER = textwrap.dedent("""\
           *settings*) printf '%s\\n' "Mode: proxy" ;;
           *command\\ -v\\ curl*) exit 0 ;;
           *cdn-cgi/trace*) printf '%s\\n' "${FAKE_TRACE:-warp=on}" ;;
+          *api.telegram.org*)
+            if [ -f "$FAKE_CALLS.healed" ]; then printf '400' ; else printf '%s' "${FAKE_TG_CODE:-400}" ; fi ;;
+          *149.154.175.50*) printf '%s' "${FAKE_DC_CODE:-400}" ;;
+          *"tunnel protocol set"*) : > "$FAKE_CALLS.healed" ; printf 'Success\\n' ;;
           *) exit 0 ;;
         esac ;;
     esac
@@ -99,8 +103,32 @@ class WarpDiagTests(unittest.TestCase):
         self.assertIn("registration new", calls)
         self.assertIn("HEALED", proc.stdout)
 
+    def test_a_tunnel_that_drops_telegram_is_not_called_healthy(self):
+        """2026-11-29 13:23: warp=on, colo=FRA, and every Telegram DC dead."""
+        proc = self._run(FAKE_TRACE="warp=on", FAKE_TG_CODE="000", FAKE_DC_CODE="000")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("DROPS Telegram", proc.stdout)
+        self.assertNotIn("the tunnel carries traffic", proc.stdout)
+        self.assertIn("WireGuard", proc.stdout)
+
+    def test_telegram_reachable_through_the_proxy_is_the_real_pass(self):
+        proc = self._run(FAKE_TRACE="warp=on", FAKE_TG_CODE="400")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("the tunnel carries traffic", proc.stdout)
+        self.assertIn("api.telegram.org", proc.stdout)
+
+    def test_repair_switches_the_protocol_to_wireguard_first(self):
+        proc = self._run("--repair", FAKE_TRACE="warp=on",
+                         FAKE_TG_CODE="000", FAKE_DC_CODE="000")
+        calls = self.calls.read_text(encoding="utf-8")
+        self.assertIn("tunnel protocol set WireGuard", calls)
+        self.assertIn("HEALED with WireGuard", proc.stdout,
+                      "probe_trace must accept the repaired state")
+
     def test_repair_tries_alternate_endpoints_before_giving_up(self):
-        proc = self._run("--repair", FAKE_TRACE="warp=off", FAKE_STATUS="Status update: Disconnected")
+        proc = self._run("--repair", FAKE_TRACE="warp=off",
+                         FAKE_STATUS="Status update: Disconnected",
+                         FAKE_TG_CODE="000", FAKE_DC_CODE="000")
         calls = self.calls.read_text(encoding="utf-8")
         self.assertIn("tunnel endpoint set", calls)
         self.assertIn("STILL DEAD", proc.stdout)

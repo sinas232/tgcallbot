@@ -9,6 +9,30 @@
 
 ---
 
+## WARP ترافیک را حمل می‌کرد ولی تلگرام را می‌انداخت (۱۴۰۵/۰۹/۰۸ و)
+
+<div dir="rtl">
+
+۱۳:۲۳: `warp=on`، `colo=FRA`، `ip=104.28.207.215` — و همان لحظه
+`DC1 unreachable` و همهٔ DCها timeout. یعنی تشخیصِ قبلی («تونل ترافیک را حمل
+می‌کند») **گمراه‌کننده** بود، چون فقط از cloudflare می‌پرسید، نه از تلگرام.
+
+`settings` جواب را داشت: `WARP tunnel protocol: MASQUE (HTTP/3)` — MASQUE
+روی بعضی مقصدهای TCP (MTProto) ترافیک را می‌اندازد.
+
+**حالا `warp_diag.sh`:**
+
+* مرحلهٔ ۳ب اضافه شد: `api.telegram.org` و `DC1:443` **از داخل همان SOCKS5**؛
+* حکمِ تازه `WARP_DROPS_TELEGRAM` برای همین حالت (نه «سالم»)؛
+* `probe_trace` فقط وقتی موفق می‌شود که **تلگرام** جواب داده باشد، نه cloudflare
+  — وگرنه روی همان خرابی اعلام پیروزی می‌کرد؛
+* `--repair` برای این حکم اول `tunnel protocol set WireGuard` را می‌زند
+  (disconnect/connect و اندازه‌گیری مجدد) و بعد endpointهای جایگزین.
+
+</div>
+
+---
+
 ## `warp_diag.sh`: تونل حالا دلیلِ مرده‌بودنش را می‌گوید (۱۴۰۵/۰۹/۰۸ ه)
 
 <div dir="rtl">
