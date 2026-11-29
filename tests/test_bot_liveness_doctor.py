@@ -142,6 +142,32 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("voice_call_manager.py", proc.stdout)
         self.assertIn("docker compose up -d --force-recreate bot", proc.stdout)
 
+    def test_a_container_that_just_started_is_not_a_verdict(self):
+        """2026-11-29 12:57: the doctor ran 16s after a recreate and shouted
+        "STUCK BEFORE THE WEB SERVER" — nothing listens on 8080 yet, and that
+        is normal. A young container must be reported as STARTING."""
+        self.env["FAKE_INSPECT"] = f"running|2080|0|{self._stamp(0.0006)}"   # ~2s old
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("verdict: STARTING", proc.stdout)
+        self.assertNotIn("STUCK BEFORE THE WEB SERVER", proc.stdout)
+        self.assertNotIn("FROZEN EVENT LOOP", proc.stdout)
+        self.assertIn("Re-run in", proc.stdout)
+        self.assertNotIn("paid orders right now", proc.stdout,
+                         "the gate cannot answer yet either — do not ask it")
+
+    def test_a_container_past_the_settle_window_is_judged_normally(self):
+        self.env["FAKE_INSPECT"] = f"running|2080|0|{self._stamp(0.05)}"     # ~3min old
+        proc = self._run()
+        self.assertNotIn("verdict: STARTING", proc.stdout)
+        self.assertIn("paid orders right now", proc.stdout)
+
+    def test_the_settle_window_is_configurable(self):
+        self.env["FAKE_INSPECT"] = f"running|2080|0|{self._stamp(0.0006)}"
+        self.env["DOCTOR_SETTLE_SECONDS"] = "0"
+        proc = self._run()
+        self.assertNotIn("verdict: STARTING", proc.stdout)
+
     def test_a_live_loop_is_alive_even_when_the_log_is_silent(self):
         """The 06:12 symptom: no log at all, but the loop may be fine."""
         self.env.update(FAKE_LAST_LINE="", FAKE_PROBE="answered")

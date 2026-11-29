@@ -80,8 +80,19 @@ stamp() { printf '%s' "$(date -u +%FT%TZ)"; }
 # ── 0. one supervisor at a time (a timer can overlap a slow round) ──────────
 exec 8>>"logs/.egress_supervisor.lock" || { echo "ERROR: lock not writable" >&2; exit 2; }
 if ! flock -n 8; then
-  echo "skip: another egress_supervisor round is still running"
-  exit 0
+  # A timer round in progress is a reason to WAIT, not to give up — but only
+  # for an operator who asked for action (--escalate). A background round
+  # simply steps aside so rounds cannot queue up behind each other.
+  if [ "$ESCALATE" = "1" ]; then
+    echo "waiting for the round already in progress (up to ${EGRESS_LOCK_WAIT_SECONDS:-180}s) ..."
+    if ! flock -w "${EGRESS_LOCK_WAIT_SECONDS:-180}" 8; then
+      echo "ERROR: another round still holds the lock after the wait — nothing was done" >&2
+      exit 1
+    fi
+  else
+    echo "skip: another egress_supervisor round is still running"
+    exit 0
+  fi
 fi
 
 # ── 1. what does the bot's own netns say? ──────────────────────────────────

@@ -110,6 +110,25 @@ if [ "$cstate" != "running" ]; then
   exit 2
 fi
 
+# 2026-11-29 12:57: the deploy had just recreated the container and the doctor
+# was run 16 seconds later. Nothing listens on 8080 yet and postgres is not
+# reachable yet, so it announced "STUCK BEFORE THE WEB SERVER" and "the gate
+# could not answer" — a false alarm at the exact moment an operator is most
+# likely to run it. A container that is still starting is not a verdict.
+SETTLE="${DOCTOR_SETTLE_SECONDS:-90}"
+if [ -n "${up:-}" ] && [ "${up%s}" -lt "$SETTLE" ]; then
+  echo
+  echo "=== verdict: STARTING — the container is ${up%s}s old (settle ${SETTLE}s) =="
+  echo "  A recreate has just happened. Nothing on 8080, no DB answer and no"
+  echo "  egress yet are all NORMAL for the first ${SETTLE}s. Re-run in $(( SETTLE - ${up%s} ))s:"
+  echo "    sleep $(( SETTLE - ${up%s} )); bash $0"
+  echo "  (if it still says this after ${SETTLE}s, RestartCount=${crestart} and the"
+  echo "   log below tell you whether it is a crash loop:)"
+  echo
+  run "$DOCKER" logs --tail 15 "$CONTAINER" 2>&1 | short
+  exit 0
+fi
+
 # ── 2. is the log itself readable? (it stopped being so on 2026-11-28) ──────
 # NOTE: in `docker inspect` the log options live in LogConfig.Config, not
 # LogConfig.Options (asking for .Options fails the template outright).

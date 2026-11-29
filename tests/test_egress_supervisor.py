@@ -154,6 +154,40 @@ class SupervisorLadderTests(_Base):
         proc = self._run("--quiet")
         self.assertIn("DOWN", proc.stdout)
 
+    def test_escalate_waits_for_a_running_round_instead_of_giving_up(self):
+        """The operator asked for action; a timer round in flight is a wait."""
+        lock = self.repo / "logs" / ".egress_supervisor.lock"
+        holder = subprocess.Popen(
+            ["bash", "-c", f'exec 9>>"{lock}"; flock 9; sleep 1; exit 0'])
+        try:
+            for _ in range(60):
+                if lock.exists():
+                    break
+                subprocess.run(["sleep", "0.05"])
+            self.env["EGRESS_LOCK_WAIT_SECONDS"] = "30"
+            proc = self._run("--escalate")
+            self.assertIn("waiting for the round already in progress", proc.stdout)
+            self.assertNotIn("skip: another egress_supervisor round", proc.stdout)
+            self.assertIn("--restart-warp", self._rung2(), proc.stdout)
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_a_background_round_still_steps_aside(self):
+        lock = self.repo / "logs" / ".egress_supervisor.lock"
+        holder = subprocess.Popen(
+            ["bash", "-c", f'exec 9>>"{lock}"; flock 9; sleep 5'])
+        try:
+            for _ in range(60):
+                if lock.exists():
+                    break
+                subprocess.run(["sleep", "0.05"])
+            proc = self._run()
+            self.assertIn("skip: another egress_supervisor round", proc.stdout)
+        finally:
+            holder.kill()
+            holder.wait()
+
     def test_escalate_goes_to_rung2_without_waiting_for_the_threshold(self):
         proc = self._run("--escalate")
         self.assertIn("forced by --escalate", proc.stdout)
