@@ -242,6 +242,37 @@ if [ "$seen_commit$seen_log$seen_watchdog$seen_beat$seen_tick" = "11111" ]; then
   exit 0
 fi
 echo
+# WHY the proof is missing matters more than the proof itself. 2026-11-29
+# 12:57: the container was up, silent and useless because the ENTRYPOINT never
+# reached main.py — wait_for_db.py was waiting for postgres that this netns
+# could not reach (a broken warp tunnel hides the docker subnet too). Nothing
+# in "INCOMPLETE" said that, and the natural next move (recreate the bot again)
+# would have looped forever.
+why_log="$(timeout -k 5 30 "$DOCKER" logs --tail 120 "$CONTAINER" 2>&1)"
+if ! printf '%s' "$why_log" | grep -q "running commit"; then
+  case "$why_log" in
+    *"Checking database connection"*)
+      echo "DIAGNOSIS: the container never reached main.py — it is stuck in"
+      echo "  wait_for_db.py: this netns cannot reach postgres. The bot shares the"
+      echo "  warp container's network namespace, so a dead tunnel hides postgres too."
+      echo "  Recreating the bot alone will loop forever. Recreate the tunnel WITH it:"
+      echo "    bash tools/deploy_voice_fix.sh --apply --restart-warp --force-hung --detach"
+      ;;
+    *"Instance lock"*)
+      echo "DIAGNOSIS: main.py started but is waiting for the instance lock. Look for"
+      echo "  'Instance lock' in the log above: a zombie backend holds it, or another"
+      echo "  process is running against the same database."
+      ;;
+    "")
+      echo "DIAGNOSIS: the container produced NO log output at all. Check that the"
+      echo "  image starts (docker inspect -f '{{.State.Status}} {{.RestartCount}}' $CONTAINER)."
+      ;;
+    *)
+      echo "DIAGNOSIS: the log has content but no 'running commit' line — read it above."
+      ;;
+  esac
+fi
+echo
 echo "INCOMPLETE: the proof timed out. Read the whole log before touching anything:"
 echo "    docker logs --tail 200 $CONTAINER"
 exit 1

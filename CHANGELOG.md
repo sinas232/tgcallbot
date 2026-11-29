@@ -9,6 +9,35 @@
 
 ---
 
+## ریشهٔ دیپلویِ ناتمام: entrypoint بی‌پایان منتظرِ postgres می‌ماند (۱۴۰۵/۰۹/۰۸ د)
+
+<div dir="rtl">
+
+`Dockerfile`: `python wait_for_db.py && python clock_guard.py && exec python main.py`
+
+و در `wait_for_db.py`: `conn = await asyncpg.connect(dsn)` — **بدون هیچ
+timeout**. وقتی نت‌نِس (همان تونلِ WARP) نمی‌تواند به postgres برسد، سوکت
+بی‌پاسخ می‌ماند و فرآیند تا ابد همان‌جا می‌نشیند؛ نتیجه دقیقاً همان چیزی است که
+در ۱۲:۵۷ دیدیم: کانتینر `Up` با `RestartCount=0`، لای ۱۰۵۴ بایتی، بدون
+`running commit`، بدون `[LoopHeartbeat]`، بدون `/health` و بدون هندلرِ
+`SIGUSR1` — و پیامِ دیپلوی فقط `INCOMPLETE`.
+
+**حالا:**
+
+* `wait_for_db.py`: هر اتصال **دو بار** کران‌دار است (`asyncpg.connect(timeout=…)`
+  و `asyncio.wait_for`)، بودجهٔ کل `WAIT_FOR_DB_SECONDS` (۱۸۰)، هر تلاش
+  لاگ می‌شود (`flush=True`)، و در پایان با صراحت می‌گوید «این مشکلِ دیتابیس
+  نیست، نت‌نِس است» + دستورِ درمان؛ بعد `exit 2` تا `restart: always` دوباره
+  تلاش کند — بهتر از سکوتِ ابدی.
+* `redeploy_bot.sh`: در `INCOMPLETE` حالا **علت** را می‌گوید: اگر لاگ
+  `Checking database connection` دارد و `running commit` ندارد ⇒ گیرِ
+  `wait_for_db` (و هشدار: بازسازیِ تنهایِ ربات تا ابد حلقه می‌زند)؛ اگر
+  `Instance lock` ⇒ backendِ زامبی؛ اگر خالی ⇒ مشکلِ خودِ image.
+
+</div>
+
+---
+
 ## یک بن‌بست: رباتِ hang‌شده هرگز نمی‌توانست خودش را نجات دهد (۱۴۰۵/۰۹/۰۸ ج)
 
 <div dir="rtl">
