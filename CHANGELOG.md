@@ -9,6 +9,24 @@
 
 ---
 
+## یک دروغِ کوچک در تشخیص: پورت ۴۴۳ تلگرام TLS نیست (۱۴۰۵/۰۹/۰۸ ز)
+
+<div dir="rtl">
+
+۱۳:۳۰: `net_check` می‌گفت `DC1 ok` و همان لحظه `warp_diag` می‌گفت
+`DC1 443 via SOCKS5: FAILED (SSL routines::wrong version number)` — چون
+پورت ۴۴۳ِ DCهای تلگرام **MTProto** حرف می‌زند، نه TLS؛ پس شکستِ handshake
+یعنی «بایت از تلگرام آمد»، نه «مسیر بسته است».
+
+حالا فقط خطاهای سطحِ انتقال (`unreachable`, `SOCKS5 request failed`,
+`Connection timed out`, …) شکست شمرده میشوند و `wrong version number` /
+`unexpected eof` / `Connection reset` یعنی CONNECT موفق. خروجی هم صریح شد:
+`CONNECT ok (MTProto, not TLS)`.
+
+</div>
+
+---
+
 ## WARP ترافیک را حمل می‌کرد ولی تلگرام را می‌انداخت (۱۴۰۵/۰۹/۰۸ و)
 
 <div dir="rtl">

@@ -92,9 +92,20 @@ TG_HTTPS="$(wexec 30 curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
 TG_DC="$(wexec 30 curl -sS -o /dev/null -w '%{http_code}' --max-time 10 -k \
               --socks5 "$SOCKS" https://149.154.175.50:443/ 2>&1)"
 case "$TG_HTTPS" in 000|"") tg_http_ok=0 ;; *[!0-9]*) tg_http_ok=0 ;; *) tg_http_ok=1 ;; esac
-case "$TG_DC" in 000|"") tg_dc_ok=0 ;; *[!0-9]*) tg_dc_ok=0 ;; *) tg_dc_ok=1 ;; esac
+# DC:443 speaks MTProto, NOT TLS. So "SSL routines::wrong version number" is
+# PROOF that the CONNECT worked and Telegram answered — treating it as a
+# failure is the bug that made this very line say FAILED while net_check showed
+# `DC1 ok` (2026-11-29 13:30). Only the transport-level errors mean failure.
+case "$TG_DC" in
+  *unreachable*|*"SOCKS5 request failed"*|*"Connection timed out"*|*"Could not resolve"*|*"Failed to connect"*|*"Connection refused"*)
+    tg_dc_ok=0 ;;
+  *"wrong version number"*|*"unexpected eof"*|*"Connection reset"*)
+    tg_dc_ok=1 ;;
+  *)
+    case "$TG_DC" in 000|"") tg_dc_ok=0 ;; *[!0-9]*) tg_dc_ok=1 ;; *) tg_dc_ok=1 ;; esac ;;
+esac
 say "  3b. api.telegram.org    : $([ "$tg_http_ok" = 1 ] && echo "reachable (HTTP $TG_HTTPS)" || echo "FAILED ($TG_HTTPS)")"
-say "      DC1 443 via SOCKS5  : $([ "$tg_dc_ok" = 1 ] && echo "CONNECT ok" || echo "FAILED ($TG_DC)")"
+say "      DC1 443 via SOCKS5  : $([ "$tg_dc_ok" = 1 ] && echo "CONNECT ok (MTProto, not TLS)" || echo "FAILED ($TG_DC)")"
 
 # ── 4. verdict ─────────────────────────────────────────────────────────────
 verdict=""

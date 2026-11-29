@@ -39,7 +39,12 @@ FAKE_DOCKER = textwrap.dedent("""\
           *cdn-cgi/trace*) printf '%s\\n' "${FAKE_TRACE:-warp=on}" ;;
           *api.telegram.org*)
             if [ -f "$FAKE_CALLS.healed" ]; then printf '400' ; else printf '%s' "${FAKE_TG_CODE:-400}" ; fi ;;
-          *149.154.175.50*) printf '%s' "${FAKE_DC_CODE:-400}" ;;
+          *149.154.175.50*)
+            if [ -n "${FAKE_DC_ERR:-}" ]; then
+              printf 'curl: (35) %s\n000' "$FAKE_DC_ERR"
+            else
+              printf '%s' "${FAKE_DC_CODE:-400}"
+            fi ;;
           *"tunnel protocol set"*) : > "$FAKE_CALLS.healed" ; printf 'Success\\n' ;;
           *) exit 0 ;;
         esac ;;
@@ -116,6 +121,23 @@ class WarpDiagTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertIn("the tunnel carries traffic", proc.stdout)
         self.assertIn("api.telegram.org", proc.stdout)
+
+    def test_a_tls_error_on_the_mtproto_port_proves_reachability(self):
+        """DC1:443 speaks MTProto: "wrong version number" = CONNECT worked.
+
+        13:30: net_check said `DC1 ok` while this line said FAILED, because a
+        TLS handshake against MTProto must fail. That is the whole point.
+        """
+        proc = self._run(FAKE_TRACE="warp=on", FAKE_TG_CODE="000", FAKE_DC_CODE="000",
+                         FAKE_DC_ERR="error:0A00010B:SSL routines::wrong version number")
+        self.assertIn("CONNECT ok (MTProto, not TLS)", proc.stdout)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertNotIn("DROPS Telegram", proc.stdout)
+
+    def test_a_transport_error_on_the_mtproto_port_is_still_a_failure(self):
+        proc = self._run(FAKE_TRACE="warp=on", FAKE_TG_CODE="000", FAKE_DC_CODE="000",
+                         FAKE_DC_ERR="SOCKS5 request failed: Host unreachable")
+        self.assertIn("DROPS Telegram", proc.stdout)
 
     def test_repair_switches_the_protocol_to_wireguard_first(self):
         proc = self._run("--repair", FAKE_TRACE="warp=on",
