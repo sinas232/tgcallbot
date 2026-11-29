@@ -340,6 +340,23 @@ case "$gate_rc" in
   *) echo "  (exit $gate_rc: the gate could not answer; treat as busy)" ;;
 esac
 
+# ── 5b. egress: a healthy loop that cannot reach Telegram serves nobody ────
+# 2026-11-29 (order 1522): /health answered, the heartbeat ticked every 60s, and
+# not one of 39 accounts could reach a DC. "ALIVE" alone was not the answer the
+# operator needed, so the same command now measures the path too.
+echo
+echo "=== 5b. egress: can this netns reach a Telegram DC? ===================="
+egress_out="$(timeout -k 5 90 "$DOCKER" exec "$CONTAINER" "$PYBIN" tools/net_check.py --timeout 2 2>&1)"
+egress_rc=$?
+printf '%s\n' "$egress_out" | grep -E '^\s*(direct:|proxy |DC[0-9])|NO path|works|broken' | head -n 8 | sed 's/^/  /'
+case "$egress_rc" in
+  0) echo "  -> egress OK (exit 0: at least one path reaches Telegram)" ;;
+  1) echo "  -> NO EGRESS (exit 1). The accounts are not the problem. Heal it:" ;
+     echo "       bash tools/egress_supervisor.sh        # one round now, in place" ;
+     echo "       bash tools/install_egress_watchdog.sh  # every 2 min, forever" ;;
+  *) echo "  (exit $egress_rc: the probe could not run — container restarting?)" ;;
+esac
+
 # ── 6. verdict ──────────────────────────────────────────────────────────────
 echo
 app_frame=0

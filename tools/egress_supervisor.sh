@@ -31,6 +31,7 @@
 # USAGE
 #   bash tools/egress_supervisor.sh              # one round, verbose
 #   bash tools/egress_supervisor.sh --quiet      # only what went wrong (systemd/cron)
+#   bash tools/egress_supervisor.sh --escalate   # operator: recreate tunnel+bot now
 #   EGRESS_WARP_RUNG_AT=3 EGRESS_COOLDOWN_SECONDS=1800 bash tools/egress_supervisor.sh
 #   bash tools/install_egress_watchdog.sh        # run it every 2 minutes, forever
 #
@@ -40,8 +41,12 @@
 set -uo pipefail
 
 QUIET=0
+ESCALATE=0
 for _arg in "$@"; do
-  case "$_arg" in --quiet|-q) QUIET=1 ;; esac
+  case "$_arg" in
+    --quiet|-q)   QUIET=1 ;;
+    --escalate)   ESCALATE=1 ;;   # an operator who already knows: go to rung 2 now
+  esac
 done
 [ "${EGRESS_SUPERVISOR_QUIET:-0}" = "1" ] && QUIET=1
 
@@ -80,13 +85,41 @@ if ! flock -n 8; then
 fi
 
 # ── 1. what does the bot's own netns say? ──────────────────────────────────
+# Exit code of net_check.py is the verdict: 0 = some path works, 1 = none.
+# ANY other code means the probe could not run (container restarting, exec
+# killed, bad image), and that must never be counted as an egress failure —
+# otherwise a deploy would look like a dead tunnel and the ladder would
+# recreate the containers it is in the middle of recreating.
 probe() {
   local out rc
   out="$(run "$PROBE_TIMEOUT" "$DOCKER" exec "$BOT_C" "$PYBIN" tools/net_check.py --timeout 2 2>&1)"
   rc=$?
-  printf '%s\n' "$out" | grep -E '^\s*(direct|proxy|verdict)' || true
+  printf '%s\n' "$out" | tail -n 12
   return "$rc"
 }
+
+skip() {                        # a non-verdict: say why agnostic words, keep the count
+  say "skip: $* — this is not an egress verdict, so no failure is counted"
+  exit 0
+}
+
+state_of() { run 20 "$DOCKER" inspect -f '{{.State.Status}}' "$BOT_C" 2>/dev/null; }
+
+BOT_STATE="$(state_of)"
+[ "$BOT_STATE" = "running" ] || skip "$BOT_C is '${BOT_STATE:-missing}'"
+
+# A container that started seconds ago has clients that are still warming up;
+# its first netns probe says nothing about the tunnel.
+STARTED_AT="$(run 20 "$DOCKER" inspect -f '{{.State.StartedAt}}' "$BOT_C" 2>/dev/null)"
+if [ -n "${STARTED_AT:-}" ]; then
+  started_epoch="$(date -d "$STARTED_AT" +%s 2>/dev/null || echo 0)"
+  if [ "$started_epoch" -gt 0 ]; then
+    age=$(( $(date +%s) - started_epoch ))
+    if [ "$age" -lt "${EGRESS_SETTLE_SECONDS:-180}" ]; then
+      skip "$BOT_C started ${age}s ago (settling for ${EGRESS_SETTLE_SECONDS:-180}s)"
+    fi
+  fi
+fi
 
 fails=0
 [ -f "$STATE" ] && fails="$(tr -dc '0-9' < "$STATE" 2>/dev/null || echo 0)"
@@ -94,6 +127,12 @@ case "$fails" in ''|*[!0-9]*) fails=0 ;; esac
 
 VERDICT="$(probe)"
 PROBE_RC=$?
+
+case "$PROBE_RC" in
+  0) : ;;
+  1) : ;;
+  *) skip "net_check could not run (exit $PROBE_RC)" ;;
+esac
 
 if [ "$PROBE_RC" = "0" ]; then
   echo "$(stamp) egress OK (failures reset from $fails)" >> "$LOG"
@@ -107,10 +146,6 @@ printf '%s' "$fails" > "$STATE"
 say "egress DOWN — probe exited $PROBE_RC (consecutive failure #$fails)"
 printf '%s\n' "$VERDICT" | sed 's/^/  /'
 
-if [ "$fails" = "1" ] && [ "$PROBE_RC" = "2" ]; then
-  say "ERROR: the probe could not run (bad arguments or no container) — fix that first"
-  exit 2
-fi
 
 # ── 2. rung 1: revive the tunnel in place (bot untouched) ──────────────────
 say "rung 1: reconnecting the WARP client in $WARP_C (no bot restart)"
@@ -128,14 +163,16 @@ fi
 say "rung 1 did not help — the path is STILL down (failure #$fails)"
 
 # ── 3. rung 2: recreate tunnel + bot, idle-gated, cooled down ──────────────
-if [ "$fails" -lt "$WARP_RUNG_AT" ]; then
+if [ "$fails" -lt "$WARP_RUNG_AT" ] && [ "$ESCALATE" != "1" ]; then
   say "waiting for rung 2 (needs $WARP_RUNG_AT consecutive failures; now $fails)"
+  say "an operator can force it: bash tools/egress_supervisor.sh --escalate"
   exit 1
 fi
+[ "$ESCALATE" = "1" ] && say "rung 2 forced by --escalate (threshold and cooldown ignored)"
 
 now_s="$(date +%s)"
 last_s="$(cat "$RECREATED_AT" 2>/dev/null | tr -dc '0-9')"
-if [ -n "${last_s:-}" ] && [ $((now_s - last_s)) -lt "$COOLDOWN" ]; then
+if [ "$ESCALATE" != "1" ] && [ -n "${last_s:-}" ] && [ $((now_s - last_s)) -lt "$COOLDOWN" ]; then
   say "rung 2 skipped: last recreate was $((now_s - last_s))s ago (cooldown ${COOLDOWN}s) — STILL down"
   exit 1
 fi

@@ -20,10 +20,20 @@ INSTALLER = ROOT / "tools" / "install_egress_watchdog.sh"
 
 FAKE_DOCKER = textwrap.dedent("""\
     #!/usr/bin/env bash
+    if [ "$1" = "inspect" ]; then
+      case "$3" in
+        *State.Status*) printf '%s\\n' "${FAKE_STATE:-running}" ;;
+        *StartedAt*)    printf '%s\\n' "${FAKE_STARTED_AT:-2026-01-01T00:00:00.000000000Z}" ;;
+        *)              printf 'running\\n' ;;
+      esac
+      exit 0
+    fi
     if [ "$1" = "exec" ]; then
-      printf '%s\\n' "  direct   : DC1 149.154.175.50:443  TIMEOUT"
-      printf '%s\\n' "  proxy    : 127.0.0.1:1080  cannot CONNECT to any DC"
-      printf '%s\\n' "  verdict  : NO path to Telegram"
+      printf '%s\\n' "  direct:"
+      printf '%s\\n' "    DC1  TIMEOUT"
+      printf '%s\\n' "  proxy 127.0.0.1:1080: greeting=ok"
+      printf '%s\\n' "    DC1  cannot CONNECT"
+      printf '%s\\n' "NO path to Telegram: proxy 127.0.0.1:1080 cannot CONNECT to a DC"
       exit "${FAKE_PROBE_RC:-1}"
     fi
     exit 0
@@ -143,6 +153,53 @@ class SupervisorLadderTests(_Base):
     def test_quiet_mode_still_reports_a_dead_path(self):
         proc = self._run("--quiet")
         self.assertIn("DOWN", proc.stdout)
+
+    def test_escalate_goes_to_rung2_without_waiting_for_the_threshold(self):
+        proc = self._run("--escalate")
+        self.assertIn("forced by --escalate", proc.stdout)
+        self.assertIn("--restart-warp", self._rung2(), proc.stdout)
+
+    def test_escalate_ignores_the_cooldown(self):
+        self._run("--escalate")
+        proc = self._run("--escalate")
+        self.assertIn("forced by --escalate", proc.stdout)
+        self.assertEqual(self._rung2().count("--restart-warp"), 2)
+
+    def test_a_normal_round_still_respects_the_threshold(self):
+        proc = self._run()
+        self.assertIn("waiting for rung 2", proc.stdout)
+        self.assertEqual(self._rung2(), "")
+
+    def test_a_restarting_container_is_not_an_egress_failure(self):
+        """A deploy recreates the bot: a probe that cannot run is not a verdict."""
+        self.env["FAKE_STATE"] = "restarting"
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("skip:", proc.stdout)
+        self.assertIn("not an egress verdict", proc.stdout)
+        self.assertFalse((self.repo / "logs" / ".egress_failures").exists(),
+                         "the ladder must not stack failures on a deploy")
+        self.assertEqual(self._rung2(), "")
+
+    def test_a_container_that_just_started_is_left_alone(self):
+        self.env["FAKE_STARTED_AT"] = subprocess.run(['date', '-u', '+%Y-%m-%dT%H:%M:%S.000000000Z'],
+                                                     capture_output=True, text=True).stdout.strip()
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("settling", proc.stdout)
+        self.assertFalse((self.repo / "logs" / ".egress_failures").exists())
+
+    def test_an_unrunnable_probe_is_not_counted(self):
+        """exit 137 = the exec was killed; that says nothing about the tunnel."""
+        proc = self._run(probe_rc="137")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("net_check could not run", proc.stdout)
+        self.assertFalse((self.repo / "logs" / ".egress_failures").exists())
+
+    def test_the_real_verdict_text_is_shown(self):
+        proc = self._run()
+        self.assertIn("NO path to Telegram", proc.stdout,
+                      "the operator must see net_check's own verdict, not a grep")
 
     def test_a_second_round_does_not_stack(self):
         lock = self.repo / "logs" / ".egress_supervisor.lock"
