@@ -56,6 +56,7 @@ WARP_C="${EGRESS_SUPERVISOR_WARP_CONTAINER:-warp_container}"
 DOCKER="${EGRESS_SUPERVISOR_DOCKER:-docker}"
 PYBIN="${EGRESS_SUPERVISOR_PYTHON:-python3}"
 WARP_RUNG_AT="${EGRESS_WARP_RUNG_AT:-3}"                 # rounds of failure before rung 2
+HANG_ROUNDS="${EGRESS_HANG_ROUNDS:-2}"                   # probe timeouts before "hung"
 COOLDOWN="${EGRESS_COOLDOWN_SECONDS:-1800}"              # no rung-2 repeat before this
 PROBE_TIMEOUT="${EGRESS_PROBE_TIMEOUT:-90}"
 
@@ -63,6 +64,7 @@ cd "$REPO" 2>/dev/null || { echo "ERROR: $REPO not found" >&2; exit 2; }
 mkdir -p logs
 LOG="logs/egress_supervisor.log"
 STATE="logs/.egress_failures"
+HANG_STATE="logs/.egress_unrunnable"
 RECREATED_AT="logs/.egress_recreated_at"
 
 run() { timeout -k 5 "$@"; }
@@ -139,10 +141,27 @@ case "$fails" in ''|*[!0-9]*) fails=0 ;; esac
 VERDICT="$(probe)"
 PROBE_RC=$?
 
+HUNG=0
+unrun=0
+[ -f "$HANG_STATE" ] && unrun="$(tr -dc '0-9' < "$HANG_STATE" 2>/dev/null || echo 0)"
+case "$unrun" in ''|*[!0-9]*) unrun=0 ;; esac
+
 case "$PROBE_RC" in
-  0) : ;;
-  1) : ;;
-  *) skip "net_check could not run (exit $PROBE_RC)" ;;
+  0|1) printf '0' > "$HANG_STATE" ;;                     # a real verdict: not hung
+  *)
+     # A probe that cannot run is normally "not a verdict" (a deploy is in
+     # flight). But when it keeps happening for HANG_ROUNDS rounds, the honest
+     # reading flips: the container is up and cannot even run python. A hung
+     # bot serves nobody, and its own idle gate can never answer — so this is
+     # the one case that must escalate WITHOUT the gate.
+     unrun=$((unrun + 1))
+     printf '%s' "$unrun" > "$HANG_STATE"
+     if [ "$unrun" -lt "$HANG_ROUNDS" ]; then
+       skip "net_check could not run (exit $PROBE_RC, $unrun/$HANG_ROUNDS)"
+     fi
+     HUNG=1
+     say "the bot could not run the probe for $unrun rounds (last exit $PROBE_RC) — it is HUNG, not busy"
+     ;;
 esac
 
 if [ "$PROBE_RC" = "0" ]; then
@@ -154,11 +173,18 @@ fi
 
 fails=$((fails + 1))
 printf '%s' "$fails" > "$STATE"
-say "egress DOWN — probe exited $PROBE_RC (consecutive failure #$fails)"
-printf '%s\n' "$VERDICT" | sed 's/^/  /'
+if [ "$HUNG" = "1" ]; then
+  printf '%s\n' "$VERDICT" | tail -n 4 | sed 's/^/  /'
+else
+  say "egress DOWN — probe exited $PROBE_RC (consecutive failure #$fails)"
+  printf '%s\n' "$VERDICT" | sed 's/^/  /'
+fi
 
 
 # ── 2. rung 1: revive the tunnel in place (bot untouched) ──────────────────
+if [ "$HUNG" = "1" ]; then
+  say "rung 1 skipped: reconnecting a tunnel cannot help a container that cannot run python"
+else
 say "rung 1: reconnecting the WARP client in $WARP_C (no bot restart)"
 run 300 bash tools/warp_heal.sh --quiet >>"logs/egress_rung1.log" 2>&1 \
   || say "rung 1: warp_heal exited non-zero (see logs/egress_rung1.log)"
@@ -172,18 +198,24 @@ if [ "$PROBE_RC" = "0" ]; then
   exit 0
 fi
 say "rung 1 did not help — the path is STILL down (failure #$fails)"
+fi
 
 # ── 3. rung 2: recreate tunnel + bot, idle-gated, cooled down ──────────────
-if [ "$fails" -lt "$WARP_RUNG_AT" ] && [ "$ESCALATE" != "1" ]; then
+FORCE_RUNG2=0
+[ "$ESCALATE" = "1" ] && FORCE_RUNG2=1
+[ "$HUNG" = "1" ] && FORCE_RUNG2=1
+
+if [ "$fails" -lt "$WARP_RUNG_AT" ] && [ "$FORCE_RUNG2" != "1" ]; then
   say "waiting for rung 2 (needs $WARP_RUNG_AT consecutive failures; now $fails)"
   say "an operator can force it: bash tools/egress_supervisor.sh --escalate"
   exit 1
 fi
 [ "$ESCALATE" = "1" ] && say "rung 2 forced by --escalate (threshold and cooldown ignored)"
+[ "$HUNG" = "1" ] && say "rung 2 forced: a hung bot cannot be gated from inside"
 
 now_s="$(date +%s)"
 last_s="$(cat "$RECREATED_AT" 2>/dev/null | tr -dc '0-9')"
-if [ "$ESCALATE" != "1" ] && [ -n "${last_s:-}" ] && [ $((now_s - last_s)) -lt "$COOLDOWN" ]; then
+if [ "$FORCE_RUNG2" != "1" ] && [ -n "${last_s:-}" ] && [ $((now_s - last_s)) -lt "$COOLDOWN" ]; then
   say "rung 2 skipped: last recreate was $((now_s - last_s))s ago (cooldown ${COOLDOWN}s) — STILL down"
   exit 1
 fi
@@ -200,8 +232,13 @@ fi
 say "rung 2: recreating the tunnel and the bot together (idle-gated, detached)"
 printf '%s' "$now_s" > "$RECREATED_AT"
 echo "$(stamp) rung 2: deploy_voice_fix --apply --restart-warp --wait-idle" >> "$LOG"
-if timeout -k 5 60 bash tools/deploy_voice_fix.sh --apply --restart-warp \
-      --wait-idle "${EGRESS_WAIT_IDLE_SECONDS:-1800}" --detach >>"logs/egress_rung2.log" 2>&1; then
+RUNG2_ARGS=(--apply --restart-warp --wait-idle "${EGRESS_WAIT_IDLE_SECONDS:-1800}" --detach)
+# A hung container's own gate would hang for the whole wait window and then
+# refuse; --force-hung is exactly for that case (see deploy_voice_fix.sh).
+[ "$HUNG" = "1" ] && RUNG2_ARGS+=(--force-hung)
+
+if timeout -k 5 60 bash tools/deploy_voice_fix.sh "${RUNG2_ARGS[@]}" \
+      >>"logs/egress_rung2.log" 2>&1; then
   say "rung 2 queued (detached, waits for an idle window) — see logs/deploy_voice_fix*.log"
 else
   say "ERROR: rung 2 could not be queued (see logs/egress_rung2.log)"

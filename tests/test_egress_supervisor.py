@@ -188,6 +188,39 @@ class SupervisorLadderTests(_Base):
             holder.kill()
             holder.wait()
 
+    def test_a_second_unrunnable_probe_means_hung_and_escalates(self):
+        """2026-11-29 12:57: the bot was up and could not even run python — its
+        own idle gate can never answer, so waiting on it would be a deadlock."""
+        self.env["EGRESS_HANG_ROUNDS"] = "2"
+        first = self._run(probe_rc="124")
+        self.assertEqual(first.returncode, 0)
+        self.assertIn("skip:", first.stdout)
+        self.assertEqual(self._rung2(), "")
+
+        second = self._run(probe_rc="124")
+        self.assertIn("it is HUNG, not busy", second.stdout)
+        self.assertIn("rung 1 skipped", second.stdout,
+                      "reconnecting a tunnel cannot fix a container that cannot run python")
+        queued = self._rung2()
+        self.assertIn("--restart-warp", queued)
+        self.assertIn("--force-hung", queued,
+                      "the gate lives inside the hung container: it must be bypassed")
+        self.assertIn("forced: a hung bot cannot be gated from inside", second.stdout)
+
+    def test_a_real_verdict_resets_the_hang_counter(self):
+        self.env["EGRESS_HANG_ROUNDS"] = "2"
+        self._run(probe_rc="124")                 # 1 unrun
+        self._run(probe_rc="1")                   # a verdict: research the tunnel
+        proc = self._run(probe_rc="124")          # 1 again, not 2
+        self.assertIn("skip:", proc.stdout)
+        self.assertNotIn("HUNG", proc.stdout)
+
+    def test_the_hung_path_does_not_wait_for_the_rung_threshold(self):
+        self.env["EGRESS_HANG_ROUNDS"] = "1"
+        self.env["EGRESS_WARP_RUNG_AT"] = "99"
+        proc = self._run(probe_rc="124")
+        self.assertIn("--force-hung", self._rung2(), proc.stdout)
+
     def test_escalate_goes_to_rung2_without_waiting_for_the_threshold(self):
         proc = self._run("--escalate")
         self.assertIn("forced by --escalate", proc.stdout)
@@ -250,6 +283,43 @@ class SupervisorLadderTests(_Base):
         finally:
             holder.kill()
             holder.wait()
+
+
+class HungAwareDeployTests(unittest.TestCase):
+    """`--wait-idle` must not hang for the whole window inside a dead container.
+
+    2026-11-29 12:57: the redeploy recreated the bot, which then never logged
+    again. `deploy_voice_fix.sh --wait-idle 1800` would have run the gate INSIDE
+    that container, waited 30 minutes and answered "STILL BUSY — nothing was
+    restarted". The one state that most needs a recreate was the one the gate
+    refused forever.
+    """
+
+    def setUp(self):
+        self.src = (ROOT / "tools" / "deploy_voice_fix.sh").read_text(encoding="utf-8")
+
+    def test_it_asks_whether_the_container_can_answer_at_all(self):
+        self.assertIn("dexec --timeout 30 \"$PYBIN\" -c", self.src)
+        self.assertIn("print('alive')", self.src)
+        self.assertIn("cannot run python", self.src)
+
+    def test_the_default_is_to_refuse_fast_and_explain(self):
+        self.assertIn("exit 4", self.src)
+        self.assertIn("A hung bot serves", self.src)
+
+    def test_force_hung_skips_the_gate_and_recreates(self):
+        self.assertIn("--force-hung) FORCE_HUNG=1", self.src)
+        self.assertIn("skipping the idle gate and recreating now", self.src)
+
+    def test_the_probe_is_bounded(self):
+        for line in self.src.splitlines():
+            if "dexec --timeout" in line:
+                self.assertNotIn("--timeout 0 ", line)
+
+    def test_it_parses(self):
+        proc = subprocess.run(["bash", "-n", str(ROOT / "tools" / "deploy_voice_fix.sh")],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 class InstallerTests(unittest.TestCase):

@@ -75,12 +75,17 @@ APPLY=0
 RECREATE=0
 RESTART_WARP=0
 WAIT_IDLE=-1
+FORCE_HUNG=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --apply) APPLY=1 ;;
     --recreate) APPLY=1; RECREATE=1 ;;
     --restart-warp) APPLY=1; RECREATE=1; RESTART_WARP=1 ;;
     --detach) DETACH=1 ;;
+    # A container that cannot run python is not "busy", it is HUNG: it serves
+    # nobody, and asking the idle gate inside it would hang for WAIT_IDLE
+    # minutes and then refuse — the one case that most needs a recreate.
+    --force-hung) FORCE_HUNG=1 ;;
     --wait-idle)
       APPLY=1; RECREATE=1
       if [ $# -ge 2 ] && [ "${2#--}" = "$2" ]; then WAIT_IDLE="$2"; shift; else WAIT_IDLE=1800; fi ;;
@@ -253,7 +258,34 @@ EOT
   exit 0
 fi
 
+# Can the container answer at all? 2026-11-29 12:57: after a recreate the bot
+# came up but never logged again (no /health, no faulthandler) — and the gate
+# path below would have waited 30 minutes inside a dead container and then said
+# "STILL BUSY — nothing was restarted" (exit 3), which is exactly backwards.
 if [ "$WAIT_IDLE" -ge 0 ]; then
+  if ! dexec --timeout 30 "$PYBIN" -c "print('alive')" 2>/dev/null | grep -q alive; then
+    echo
+    echo "*** the bot container cannot run python: it is HUNG or crash-looping."
+    if [ "$FORCE_HUNG" = "1" ]; then
+      echo "    --force-hung given: a container that cannot answer serves nobody;"
+      echo "    skipping the idle gate and recreating now."
+      WAIT_IDLE=-1
+    else
+      cat <<'EOT'
+
+*** NOT HUNG-AWARE: the gate lives inside that container, so asking it would
+*** hang for the whole --wait-idle window and then refuse. A hung bot serves
+*** nobody, but recreating is still YOUR call:
+
+    bash tools/deploy_voice_fix.sh --apply --restart-warp --force-hung --detach
+
+*** (drop --restart-warp if the tunnel is healthy). It drops every voice
+*** session that a working bot might have been holding — check first:
+    docker logs --tail 120 telegram_bot_container 2>&1
+EOT
+      exit 4
+    fi
+  fi
   echo
   echo "=== idle gate: is any paid order running right now? ==================="
   # The ONLY durable answer: the orders table. docker logs guessing is not
