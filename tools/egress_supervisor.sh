@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Keep the Telegram path alive WITHOUT an operator, and without guessing.
+#
+# WHY (2026-11-29, order 1522)
+# ===========================
+#     [VoiceNet] no egress path to Telegram: proxy 127.0.0.1:1080 cannot CONNECT
+#     to any DC and DIRECT TCP to every DC times out.
+#
+# Every account failed with that line, one per 30s, while nobody was watching.
+# The bot is now smart enough to STOP burning accounts (services/egress_guard.py
+# pauses the waves and ends an unserved build with a refund), but it cannot heal
+# the tunnel: the SOCKS5 proxy lives inside `warp_container`, which shares its
+# network namespace with the bot. So the healing belongs on the host, on a timer,
+# where it does not care whether anyone is logged in.
+#
+# THE LADDER (least destructive first; every rung re-measures)
+#   1. in-place: hack-free `warp-cli connect` inside warp_container — the bot and
+#      every live voice session are untouched (tools/warp_heal.sh does it, with
+#      the tunnel verdict taken from docker's own healthcheck);
+#   2. recreate the tunnel AND the bot together — only after the path stayed dead
+#      for several rounds AND the orders table says IDLE. It is queued with
+#      --wait-idle, so a paid order is never dropped: the deploy waits for it.
+#      A failed rung 2 is not repeated for COOLDOWN seconds (default 1800),
+#      because a recreate storm is worse than a slow recovery.
+#
+# WHAT IT NEVER DOES
+#   * never restarts warp alone (the bot would lose its route to postgres/redis),
+#   * never recreates anything while voice_idle_gate says BUSY,
+#   * never holds your shell: every docker/git call is wrapped in `timeout`.
+#
+# USAGE
+#   bash tools/egress_supervisor.sh              # one round, verbose
+#   bash tools/egress_supervisor.sh --quiet      # only what went wrong (systemd/cron)
+#   EGRESS_WARP_RUNG_AT=3 EGRESS_COOLDOWN_SECONDS=1800 bash tools/egress_supervisor.sh
+#   bash tools/install_egress_watchdog.sh        # run it every 2 minutes, forever
+#
+# EXIT CODES
+#   0 the path works (now, or after healing)    1 still dead this round
+#   2 setup problem (no container / no repo)
+set -uo pipefail
+
+QUIET=0
+for _arg in "$@"; do
+  case "$_arg" in --quiet|-q) QUIET=1 ;; esac
+done
+[ "${EGRESS_SUPERVISOR_QUIET:-0}" = "1" ] && QUIET=1
+
+REPO="${EGRESS_SUPERVISOR_REPO:-/opt/tgcallbot}"
+BOT_C="${EGRESS_SUPERVISOR_BOT_CONTAINER:-telegram_bot_container}"
+WARP_C="${EGRESS_SUPERVISOR_WARP_CONTAINER:-warp_container}"
+DOCKER="${EGRESS_SUPERVISOR_DOCKER:-docker}"
+PYBIN="${EGRESS_SUPERVISOR_PYTHON:-python3}"
+WARP_RUNG_AT="${EGRESS_WARP_RUNG_AT:-3}"                 # rounds of failure before rung 2
+COOLDOWN="${EGRESS_COOLDOWN_SECONDS:-1800}"              # no rung-2 repeat before this
+PROBE_TIMEOUT="${EGRESS_PROBE_TIMEOUT:-90}"
+
+cd "$REPO" 2>/dev/null || { echo "ERROR: $REPO not found" >&2; exit 2; }
+mkdir -p logs
+LOG="logs/egress_supervisor.log"
+STATE="logs/.egress_failures"
+RECREATED_AT="logs/.egress_recreated_at"
+
+run() { timeout -k 5 "$@"; }
+
+say() {                                   # quiet: keep only the alarming lines
+  if [ "$QUIET" = "1" ]; then
+    printf '%s\n' "$*" | grep --line-buffered -E 'DOWN|STILL|REFUSED|ERROR|healed|BUSY|changed' || true
+  else
+    printf '%s\n' "$*"
+  fi
+}
+
+stamp() { printf '%s' "$(date -u +%FT%TZ)"; }
+
+# ── 0. one supervisor at a time (a timer can overlap a slow round) ──────────
+exec 8>>"logs/.egress_supervisor.lock" || { echo "ERROR: lock not writable" >&2; exit 2; }
+if ! flock -n 8; then
+  echo "skip: another egress_supervisor round is still running"
+  exit 0
+fi
+
+# ── 1. what does the bot's own netns say? ──────────────────────────────────
+probe() {
+  local out rc
+  out="$(run "$PROBE_TIMEOUT" "$DOCKER" exec "$BOT_C" "$PYBIN" tools/net_check.py --timeout 2 2>&1)"
+  rc=$?
+  printf '%s\n' "$out" | grep -E '^\s*(direct|proxy|verdict)' || true
+  return "$rc"
+}
+
+fails=0
+[ -f "$STATE" ] && fails="$(tr -dc '0-9' < "$STATE" 2>/dev/null || echo 0)"
+case "$fails" in ''|*[!0-9]*) fails=0 ;; esac
+
+VERDICT="$(probe)"
+PROBE_RC=$?
+
+if [ "$PROBE_RC" = "0" ]; then
+  echo "$(stamp) egress OK (failures reset from $fails)" >> "$LOG"
+  printf '0' > "$STATE"
+  say "egress OK — path to Telegram works, nothing to do"
+  exit 0
+fi
+
+fails=$((fails + 1))
+printf '%s' "$fails" > "$STATE"
+say "egress DOWN — probe exited $PROBE_RC (consecutive failure #$fails)"
+printf '%s\n' "$VERDICT" | sed 's/^/  /'
+
+if [ "$fails" = "1" ] && [ "$PROBE_RC" = "2" ]; then
+  say "ERROR: the probe could not run (bad arguments or no container) — fix that first"
+  exit 2
+fi
+
+# ── 2. rung 1: revive the tunnel in place (bot untouched) ──────────────────
+say "rung 1: reconnecting the WARP client in $WARP_C (no bot restart)"
+run 300 bash tools/warp_heal.sh --quiet >>"logs/egress_rung1.log" 2>&1 \
+  || say "rung 1: warp_heal exited non-zero (see logs/egress_rung1.log)"
+sleep "${EGRESS_RUNG1_SETTLE_SECONDS:-12}"
+VERDICT="$(probe)"
+PROBE_RC=$?
+if [ "$PROBE_RC" = "0" ]; then
+  printf '0' > "$STATE"
+  echo "$(stamp) healed by rung 1 (in-place reconnect) after $fails failure(s)" >> "$LOG"
+  say "healed by rung 1 — the tunnel carries traffic again, the bot was never restarted"
+  exit 0
+fi
+say "rung 1 did not help — the path is STILL down (failure #$fails)"
+
+# ── 3. rung 2: recreate tunnel + bot, idle-gated, cooled down ──────────────
+if [ "$fails" -lt "$WARP_RUNG_AT" ]; then
+  say "waiting for rung 2 (needs $WARP_RUNG_AT consecutive failures; now $fails)"
+  exit 1
+fi
+
+now_s="$(date +%s)"
+last_s="$(cat "$RECREATED_AT" 2>/dev/null | tr -dc '0-9')"
+if [ -n "${last_s:-}" ] && [ $((now_s - last_s)) -lt "$COOLDOWN" ]; then
+  say "rung 2 skipped: last recreate was $((now_s - last_s))s ago (cooldown ${COOLDOWN}s) — STILL down"
+  exit 1
+fi
+
+# Another operator/deploy may already be recreating the containers.
+if command -v flock >/dev/null 2>&1; then
+  exec 7>>"logs/.redeploy.lock" || true
+  if ! flock -n 7; then
+    say "rung 2 skipped: a redeploy holds logs/.redeploy.lock — not racing it"
+    exit 1
+  fi
+fi
+
+say "rung 2: recreating the tunnel and the bot together (idle-gated, detached)"
+printf '%s' "$now_s" > "$RECREATED_AT"
+echo "$(stamp) rung 2: deploy_voice_fix --apply --restart-warp --wait-idle" >> "$LOG"
+if timeout -k 5 60 bash tools/deploy_voice_fix.sh --apply --restart-warp \
+      --wait-idle "${EGRESS_WAIT_IDLE_SECONDS:-1800}" --detach >>"logs/egress_rung2.log" 2>&1; then
+  say "rung 2 queued (detached, waits for an idle window) — see logs/deploy_voice_fix*.log"
+else
+  say "ERROR: rung 2 could not be queued (see logs/egress_rung2.log)"
+fi
+exit 1

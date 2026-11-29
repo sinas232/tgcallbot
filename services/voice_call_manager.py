@@ -610,6 +610,11 @@ async def _effective_voice_proxy(account_id: Optional[int] = None) -> Optional[D
     _VOICE_PROXY_STATE["probed_at"] = now
     _VOICE_PROXY_STATE["ok"] = ok
     if ok:
+        try:
+            from services import egress_guard as _egress
+            _egress.note_ok(f"proxy preflight acc={account_id}")
+        except Exception as exc:
+            logger.debug("[EgressGuard] note_ok skipped: %r", exc)
         logger.info(
             "[VoiceNet] proxy=%s reaches Telegram (SOCKS5 CONNECT ok) acc=%s",
             target, account_id)
@@ -625,16 +630,29 @@ async def _effective_voice_proxy(account_id: Optional[int] = None) -> Optional[D
         logger.warning(
             "[VoiceNet] proxy=%s cannot reach Telegram, DIRECT does — "
             "voice clients will connect DIRECT", target)
+        try:
+            from services import egress_guard as _egress
+            _egress.note_ok(f"DIRECT after proxy failure acc={account_id}")
+        except Exception as exc:
+            logger.debug("[EgressGuard] note_ok skipped: %r", exc)
         return None
     _VOICE_PROXY_STATE["ok"] = False
     _VOICE_PROXY_STATE["probed_at"] = 0.0        # re-probe on the next attempt
-    raise RuntimeError(
+    _egress_msg = (
         f"[VoiceNet] no egress path to Telegram: proxy {target} cannot CONNECT "
         "to any DC and DIRECT TCP to every DC times out. The WARP tunnel / host "
         "egress is broken; recreate the tunnel AND the bot together, because the "
         "bot shares the warp container's network namespace: "
         "`docker compose up -d --force-recreate warp routefix bot`. This is NOT an "
         "account problem.")
+    # Hand the verdict to the shared guard: every other wave/order must stop
+    # walking into the same wall (order 1522 burned 153, 149, 124, 120, 119…).
+    try:
+        from services import egress_guard as _egress
+        _egress.note_failure(_egress_msg, source=f"client init acc={account_id}")
+    except Exception as exc:
+        logger.debug("[EgressGuard] note_failure skipped: %r", exc)
+    raise RuntimeError(_egress_msg)
 
 
 logger.info(

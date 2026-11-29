@@ -185,6 +185,11 @@ services:
       # دقیقاً اندازه‌گیری می‌شود، نه حدس. 0 = خاموش.
       - LOOP_HEARTBEAT=${LOOP_HEARTBEAT:-1}
       - LOOP_HEARTBEAT_SECONDS=${LOOP_HEARTBEAT_SECONDS:-60}
+      # Egress is a property of the host: while there is no path to a Telegram DC
+      # the join waves pause instead of burning one account per 30s.
+      - EGRESS_GUARD_TTL=${EGRESS_GUARD_TTL:-20}
+      - EGRESS_GUARD_RETRY_SECONDS=${EGRESS_GUARD_RETRY_SECONDS:-30}
+      - EGRESS_UNSERVED_ABORT_SECONDS=${EGRESS_UNSERVED_ABORT_SECONDS:-900}
     depends_on:
       warp:
         condition: service_healthy

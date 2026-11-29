@@ -46,6 +46,10 @@ REQUIRED_DOCUMENTED = {
     'BOT_LOG_MAX_SIZE', 'BOT_LOG_MAX_FILE',
     # 2026-11-28: silence had no shape — these make a stalled loop measurable.
     'LOOP_HEARTBEAT', 'LOOP_HEARTBEAT_SECONDS',
+    # 2026-11-29 egress incident (order 1522): a dead tunnel must be a
+    # measured, shared fact — and an unserved build must not bill.
+    'EGRESS_GUARD_TTL', 'EGRESS_GUARD_RETRY_SECONDS',
+    'EGRESS_UNSERVED_ABORT_SECONDS',
 }
 
 # Pre-existing undocumented knobs at the time this ratchet was added.

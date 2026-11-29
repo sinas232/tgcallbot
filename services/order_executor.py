@@ -18,6 +18,7 @@ from services.join_brain import (join_brain, OUTCOME_OK, OUTCOME_DEAD,
 from services.session_ownership import (SessionInUseError, is_auth_key_duplicated,
                                         is_fatal_auth_error, fatal_auth_category)
 from services import self_healing
+from services import egress_guard
 from services.anti_spam import anti_spam
 from services.voice_cooldown import voice_cooldown
 # ── Telegram-side (infrastructure) failure bucket ───────────────────────────
@@ -1076,6 +1077,13 @@ class OrderExecutor:
 	    # key. Abort the wave to avoid hammering possibly invalidated keys.
 	    dup406_streak = 0
 	    live = int(vcm.get_active_count(order_id))
+	    # The shortfall report below reads joined_ids; a build that never reaches
+	    # the end of its first iteration (cancelled, or a dead-egress abort) used
+	    # to raise NameError there — after the order had already been decided.
+	    joined_ids: Set[int] = set()
+	    # Set once per dead-egress episode so a paused build logs ONE line, not one
+	    # per retry (order 1522 produced a wall of identical account failures).
+	    egress_pause_noted = False
 
 	    while self._is_order_active(order_id) and live < target_count:
 	        if live > last_live_seen:
@@ -1084,6 +1092,47 @@ class OrderExecutor:
 	        await join_brain.wait_if_paused(order_id)
 	        if not self._is_order_active(order_id):
 	            break
+
+	        # ── EGRESS GATE (2026-11-29, order 1522) ──────────────────────
+	        # Egress is a property of the HOST, not of an account: when the WARP
+	        # tunnel is down, every account dies with the same 30s
+	        # "[VoiceNet] no egress path" and the pool is spent rediscovering one
+	        # fact. The guard is transparent until a real client failure is
+	        # recorded, so healthy builds are untouched; after that, wait for the
+	        # PATH instead of sacrificing accounts — and give the customer an
+	        # honest end (unused prepayment refunded) when it does not come back.
+	        try:
+	            _egress_ok = await egress_guard.gate_open()
+	        except Exception as _egress_err:
+	            logger.debug("Order %s: egress gate unavailable (%r)", order_id, _egress_err)
+	            _egress_ok = True
+	        if not _egress_ok:
+	            _dead_for = egress_guard.dead_for()
+	            live = int(vcm.get_active_count(order_id))
+	            if _dead_for >= egress_guard.abort_seconds():
+	                logger.error(
+	                    "Order %s: no path to Telegram for %.0f min (live=%s/%s) — "
+	                    "ending the build. Waiting longer cannot help: the tunnel is "
+	                    "down, not the accounts. The order fails with the unused "
+	                    "prepayment refunded; heal the tunnel (tools/egress_supervisor.sh "
+	                    "or warp_heal.sh) and the next order joins normally.",
+	                    order_id, _dead_for / 60.0, live, target_count)
+	                if order_id in self.active_orders:
+	                    self.active_orders[order_id]["build_abort_reason"] = "EGRESS_DEAD"
+	                break
+	            if not egress_pause_noted:
+	                egress_pause_noted = True
+	                logger.warning(
+	                    "Order %s: no path to Telegram (dead %.0fs) — join waves PAUSED. "
+	                    "No account is being started, retried or burned; the path is "
+	                    "re-checked every %.0fs. This is a tunnel/egress fault, not an "
+	                    "account fault (see tools/egress_supervisor.sh).",
+	                    order_id, _dead_for, egress_guard.retry_seconds())
+	            await asyncio.sleep(egress_guard.retry_seconds())
+	            continue
+	        if egress_pause_noted:
+	            egress_pause_noted = False
+	            logger.info("Order %s: egress is back — resuming join waves", order_id)
 
 	        window = 1 if sequential else join_brain.get_window(order_id)
 	        need = max(0, target_count - live)
