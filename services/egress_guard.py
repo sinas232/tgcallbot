@@ -42,7 +42,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -86,12 +86,45 @@ def abort_seconds() -> float:
     return max(60.0, _env_float("EGRESS_UNSERVED_ABORT_SECONDS", DEFAULT_ABORT_SECONDS))
 
 
+# ── the MEDIA gate (registered by the voice manager) ──────────────────────
+# The TCP probe above cannot see a dead WebRTC/UDP relay: DNS answers, the MTU
+# is fine and Telegram still speaks MTProto, but no account can join. The voice
+# layer knows that (services/media_outage.py); it registers a callable here so
+# the wave engine can stop on it without importing the voice stack.
+_MEDIA_GATE: Optional[Callable[[], Tuple[float, bool, float]]] = None
+
+
+def register_media_gate(fn: Optional[Callable[[], Tuple[float, bool, float]]]) -> None:
+    """Register ``() -> (blocked_seconds, canary_due, down_for_seconds)``."""
+    global _MEDIA_GATE
+    _MEDIA_GATE = fn
+
+
+def media_state() -> Tuple[float, bool, float]:
+    """``(blocked_seconds, canary_due, down_for)``; (0, False, 0) when unknown.
+
+    Fail-open in every direction: an unregistered or raising gate is NOT
+    evidence that the media path is dead, and a canary due means the engine
+    must be allowed to try one real join — that is the only honest probe.
+    """
+    if _MEDIA_GATE is None:
+        return 0.0, False, 0.0
+    try:
+        blocked, canary, down = _MEDIA_GATE()
+        return float(blocked), bool(canary), float(down)
+    except Exception as exc:                       # pragma: no cover - defensive
+        logger.debug("[EgressGuard] media gate failed (%r); fail-open", exc)
+        return 0.0, False, 0.0
+
+
 def _reset_for_tests() -> None:
     global _inflight, _inflight_loop
+    global _MEDIA_GATE
     _state.update({"ok": None, "checked_at": 0.0, "dead_since": 0.0,
                    "failures": 0, "reason": "", "probes": 0})
     _inflight = None
     _inflight_loop = None
+    _MEDIA_GATE = None
 
 
 # ── state transitions ─────────────────────────────────────────────────────
@@ -123,16 +156,28 @@ def note_failure(reason: str = "", source: str = "") -> None:
 
 
 def dead_for() -> float:
-    """How long the path has been known-dead (0.0 when it is fine or unknown)."""
-    if _state["ok"] is not False or not _state["dead_since"]:
-        return 0.0
-    return max(0.0, time.monotonic() - float(_state["dead_since"]))
+    """How long the path has been known-dead (0.0 when it is fine or unknown).
+
+    Includes the MEDIA path: on 2026-11-30 21:33 TCP to every DC worked
+    (``[VoiceNet] ... CONNECT ok``) while every single join died with a bare
+    ``TimeoutError``. ``dead_for()`` was 0.0 for nine minutes, so the 0-live
+    abort never fired, no refund was issued and two orders burned the whole
+    account pool until a human cancelled them. If either path is dead, this
+    build is not being served.
+    """
+    tcp = 0.0
+    if _state["ok"] is False and _state["dead_since"]:
+        tcp = max(0.0, time.monotonic() - float(_state["dead_since"]))
+    _, _, media = media_state()
+    return max(tcp, media)
 
 
 def state() -> Dict[str, Any]:
     return {
         "ok": _state["ok"],
         "dead_for_s": round(dead_for(), 1),
+        "media_blocked_s": round(media_state()[0], 1),
+        "media_down_for_s": round(media_state()[2], 1),
         "failures": int(_state["failures"]),
         "checked_ago_s": (round(time.monotonic() - float(_state["checked_at"]), 1)
                           if _state["checked_at"] else None),
@@ -255,6 +300,9 @@ async def gate_open() -> bool:
     so the hot path never spends a network round-trip of its own. Until then it
     is transparent, which keeps every healthy build exactly as fast as before.
     """
+    blocked, canary, _ = media_state()
+    if blocked > 0 and not canary:
+        return False
     if _state["ok"] is not False:
         return True
     return await healthy()

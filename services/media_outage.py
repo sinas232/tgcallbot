@@ -78,6 +78,7 @@ class MediaOutageBreaker:
         self._opens: int = 0
         self._last_error: str = ""
         self._next_canary: float = 0.0
+        self._down_since: float = 0.0   # first moment the media path went dead
         self._last_persist: float = 0.0
 
     # ── observation ─────────────────────────────────────────────────────
@@ -113,6 +114,8 @@ class MediaOutageBreaker:
             cap = max(base, float(_cfg("VOICE_MEDIA_OUTAGE_MAX_SECONDS", 900)))
             reset_after = max(120.0, float(_cfg("VOICE_MEDIA_OUTAGE_RESET_SECONDS", 1800)))
 
+            if not self._down_since:
+                self._down_since = now
             self._opens = self._opens + 1 if (self._since and
                                               now - self._since <= reset_after) else 1
             cooldown = min(cap, base * (2 ** max(0, self._opens - 1)))
@@ -138,6 +141,7 @@ class MediaOutageBreaker:
             self._chats, self._accounts = {}, {}
             self._until = 0.0
             self._next_canary = 0.0
+            self._down_since = 0.0
             # `_opens`/`_since` survive so a flapping path (canary succeeds,
             # outage reopens a minute later) escalates instead of restarting at
             # the base cooldown. They reset themselves after RESET_SECONDS.
@@ -181,12 +185,40 @@ class MediaOutageBreaker:
         except Exception:
             return 0.0, False
 
+    def canary_due(self, now: Optional[float] = None) -> bool:
+        """Is a canary join allowed right now?"""
+        try:
+            now = float(now if now is not None else self._now())
+            return self._until > now and now >= self._next_canary
+        except Exception:
+            return False
+
+    def down_for(self, now: Optional[float] = None) -> float:
+        """How long this host's media path has been continuously dead (0 = fine).
+
+        This is the number the order engine aborts a 0-live build on: while the
+        accounts are innocent, waiting longer only spends the customer's window.
+        """
+        try:
+            if not self._down_since or self._until <= 0:
+                return 0.0
+            now = float(now if now is not None else self._now())
+            return max(0.0, now - self._down_since)
+        except Exception:
+            return 0.0
+
+    def gate_snapshot(self) -> Tuple[float, bool, float]:
+        """``(blocked_seconds, canary_due, down_for)`` for services.egress_guard."""
+        now = float(self._now()) if callable(self._now) else time.time()
+        return (max(0.0, self._until - now), self.canary_due(now), self.down_for(now))
+
     def status(self) -> Dict[str, Any]:
         now = float(self._now()) if callable(self._now) else time.time()
         return {
             "open": self._until > now,
             "until": round(self._until, 3),
             "blocked_seconds": int(max(0.0, self._until - now)),
+            "down_for_seconds": int(self.down_for(now)),
             "opens": self._opens,
             "chats": sorted(self._chats.keys()),
             "accounts": sorted(self._accounts.keys()),

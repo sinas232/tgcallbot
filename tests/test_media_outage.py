@@ -135,6 +135,76 @@ def test_no_account_credentials_or_sessions_in_the_state(breaker, tmp_path):
     assert "session" not in raw.lower()
 
 
+def test_a_dead_media_path_closes_the_wave_gate(breaker):
+    """The gate the 21:33 incident needed: TCP green, media dead, no joins."""
+    from services import egress_guard
+    egress_guard._reset_for_tests()
+    egress_guard.register_media_gate(breaker.gate_snapshot)
+    try:
+        egress_guard.note_ok("test")          # TCP is perfect, as it was
+        breaker.note_failure(-100111, 1, "TimeoutError")
+        breaker.note_failure(-100111, 2, "TimeoutError")
+        assert breaker.note_failure(-100222, 3, "TimeoutError") is True
+        blocked, canary, down = egress_guard.media_state()
+        assert blocked > 0 and canary is False
+        import asyncio
+        asyncio.run(_assert_gate_closed(egress_guard))
+    finally:
+        egress_guard._reset_for_tests()
+
+
+async def _assert_gate_closed(egress_guard):
+    assert await egress_guard.gate_open() is False
+
+
+def test_the_build_abort_clock_sees_the_media_outage(breaker):
+    """`dead_for()` was 0.0 for nine minutes while every join timed out."""
+    from services import egress_guard
+    egress_guard._reset_for_tests()
+    egress_guard.register_media_gate(breaker.gate_snapshot)
+    try:
+        egress_guard.note_ok("tcp is fine")
+        breaker.note_failure(-100111, 1, "TimeoutError")
+        breaker.note_failure(-100111, 2, "TimeoutError")
+        breaker.note_failure(-100222, 3, "TimeoutError")
+        breaker.clock.tick(300)
+        assert egress_guard.dead_for() >= 299, "the 0-live abort must be able to fire"
+    finally:
+        egress_guard._reset_for_tests()
+
+
+def test_a_canary_reopens_the_gate_so_recovery_is_detected(breaker):
+    from services import egress_guard
+    egress_guard._reset_for_tests()
+    egress_guard.register_media_gate(breaker.gate_snapshot)
+    try:
+        breaker.note_failure(-100111, 1, "TimeoutError")
+        breaker.note_failure(-100111, 2, "TimeoutError")
+        breaker.note_failure(-100222, 3, "TimeoutError")
+        assert egress_guard.media_state()[1] is False
+        breaker.clock.tick(120)
+        assert egress_guard.media_state()[1] is True, "canary due -> engine may try"
+        import asyncio
+        assert asyncio.run(egress_guard.gate_open()) is True
+    finally:
+        egress_guard._reset_for_tests()
+
+
+def test_a_successful_join_clears_the_gate_and_the_clock(breaker):
+    from services import egress_guard
+    egress_guard._reset_for_tests()
+    egress_guard.register_media_gate(breaker.gate_snapshot)
+    try:
+        breaker.note_failure(-100111, 1, "TimeoutError")
+        breaker.note_failure(-100111, 2, "TimeoutError")
+        breaker.note_failure(-100222, 3, "TimeoutError")
+        breaker.clock.tick(200)
+        breaker.note_success()
+        assert egress_guard.media_state() == (0.0, False, 0.0)
+    finally:
+        egress_guard._reset_for_tests()
+
+
 def test_config_knobs_exist_and_are_documented():
     os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://x:x@h/db")
     import config

@@ -1113,6 +1113,11 @@ class VoiceCallManager:
         try:
             from services.media_outage import MediaOutageBreaker
             self._media_outage = MediaOutageBreaker()
+            # Let the wave engine stop on a host-wide media outage: the TCP
+            # probe in egress_guard is blind to it, and a 0-live build must end
+            # with a refund instead of spending the account pool.
+            from services import egress_guard as _egress_guard
+            _egress_guard.register_media_gate(self._media_outage.gate_snapshot)
         except Exception:  # pragma: no cover - the join path must not depend on it
             self._media_outage = None
 
