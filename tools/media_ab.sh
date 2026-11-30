@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# One command, no placeholders: does the TUNNEL break the media leg or not?
+#
+# WHY
+# ===
+# 2026-11-30: every probe was green (udp_dns_ok=True, warp_mtu=1280,
+# zombies=0, proxy_ok=True, "healed in place") and every join still died with a
+# bare TimeoutError. No host probe can see that. Only a REAL production join
+# can — and the only way to read the answer is to run it twice: once the way the
+# bot does it (through the WARP SOCKS5) and once without it.
+#
+# The operator should not have to fill in ids to get that answer, so this script
+# wraps `tools/prod_join_probe.py` (which auto-picks an active account and the
+# chat of the most recent voice session) and compares the two runs.
+#
+# USAGE (host, in the repo directory)
+#   bash tools/media_ab.sh                 # both runs + verdict
+#   bash tools/media_ab.sh --seconds 20    # stay joined 20s to check the transport
+#   MEDIA_AB_BOT=telegram_bot_container bash tools/media_ab.sh
+#
+# EXIT CODES
+#   0 both runs joined (the media path is fine right now)
+#   1 both runs failed (the tunnel is NOT the cause — read the printed next step)
+#   2 tunnel-only failure (run tools/media_route_direct.sh --apply)
+#   3 the probe could not run (setup)
+set -uo pipefail
+
+BOT_C="${MEDIA_AB_BOT:-telegram_bot_container}"
+DOCKER="${MEDIA_AB_DOCKER:-docker}"
+PYBIN="${MEDIA_AB_PYTHON:-python3}"
+EXTRA=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --seconds) shift; EXTRA+=("--seconds" "${1:-0}"); shift || true ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    *) EXTRA+=("$1"); shift ;;
+  esac
+done
+
+say() { printf '%s\n' "$*"; }
+
+run_probe() {
+  local label="$1"; shift
+  say ""
+  say "══════ $label ══════"
+  timeout -k 5 300 "$DOCKER" exec "$BOT_C" "$PYBIN" tools/prod_join_probe.py "$@"
+  return $?
+}
+
+say "media A/B — the same production join, with and without the tunnel"
+say "  with   : the bot's own path (WARP SOCKS5 for MTProto)"
+say "  without: --direct (no SOCKS5; proves whether the tunnel eats the media leg)"
+
+run_probe "RUN 1/2 — WITH the tunnel (production path)" "${EXTRA[@]}"
+RC_TUNNEL=$?
+if [ "$RC_TUNNEL" = "2" ]; then
+  say ""
+  say "SETUP: the probe could not even start (see the ERROR line above)."
+  exit 3
+fi
+
+run_probe "RUN 2/2 — WITHOUT the tunnel (--direct)" --direct "${EXTRA[@]}"
+RC_DIRECT=$?
+if [ "$RC_DIRECT" = "2" ]; then
+  say ""
+  say "SETUP: the --direct probe could not start (see the ERROR line above)."
+  exit 3
+fi
+
+say ""
+say "══════ VERDICT ══════"
+if [ "$RC_TUNNEL" = "0" ] && [ "$RC_DIRECT" = "0" ]; then
+  say "both runs joined: the media path works right now."
+  say "if orders still fail, it is not this host — re-run the wave and read"
+  say "  docker logs --tail 100 $BOT_C 2>&1 | grep -E 'join_transport_failed|MediaOutage|joined successfully'"
+  exit 0
+elif [ "$RC_TUNNEL" != "0" ] && [ "$RC_DIRECT" = "0" ]; then
+  say "the tunnel is the cause: the SAME join works without WARP."
+  say "fix (keeps MTProto in WARP, sends only Telegram's media ranges direct):"
+  say "  bash tools/media_route_direct.sh            # dry-run, shows the plan"
+  say "  bash tools/media_route_direct.sh --apply    # do it"
+  say "then re-run this script; RUN 1 must join too."
+  say "undo any time with: bash tools/media_route_direct.sh --revert"
+  exit 2
+elif [ "$RC_TUNNEL" = "0" ] && [ "$RC_DIRECT" != "0" ]; then
+  say "the tunnel works and the direct path does not: WARP is REQUIRED here."
+  say "keep USE_PROXY=true and do not run media_route_direct.sh."
+  say "the --direct failure above is expected on this host — read it for the record only."
+  exit 0
+else
+  say "both paths fail identically: the tunnel is NOT the cause."
+  say "next (in this order):"
+  say "  1. another chat:   bash tools/media_ab.sh --chat -100…   (an active call)"
+  say "  2. presence only:  docker exec $BOT_C $PYBIN tools/prod_join_probe.py --presence-only"
+  say "  3. the call itself: is the voice chat still live, and are our accounts members?"
+  exit 1
+fi

@@ -50,8 +50,7 @@
 #   MEDIA_ROUTE_CIDRS="91.108.56.0/22 91.108.4.0/22" bash tools/media_route_direct.sh --apply
 #
 # PROOF IT WORKED (a probe cannot prove this — only a real join can)
-#   docker exec telegram_bot_container python3 tools/prod_join_probe.py \
-#       --account <id> --chat <chat> --order 0
+#   bash tools/media_ab.sh          # same join, with and without the tunnel
 #   docker logs --tail 60 telegram_bot_container 2>&1 | grep -E 'joined successfully|join_transport_failed'
 #
 # EXIT CODES
@@ -152,7 +151,7 @@ do_apply() {
   [ "$rc" = "0" ] || fail "at least one step failed (see the lines above; --revert undoes all of it)"
   say "APPLIED. MTProto still uses the tunnel; Telegram's media ranges do not."
   say "  proof (only a real join proves it):"
-  say "    docker exec $BOT_C python3 tools/prod_join_probe.py --account <id> --chat <chat>"
+  say "    bash tools/media_ab.sh        (no ids needed: it picks them from the DB)"
   return 0
 }
 

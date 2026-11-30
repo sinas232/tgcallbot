@@ -1472,6 +1472,21 @@ class DatabaseManager:
             return to_dict(await db_session.get(TelegramAccount, aid))
 
     @staticmethod
+    async def get_last_voice_chat_id():
+        """chat_id of the most recent voice session (None when there is none).
+
+        Used by tools/prod_join_probe.py so the operator can run it without
+        hunting for an id: the last call the bot tried is the interesting one.
+        """
+        async with AsyncSessionLocal() as db_session:
+            res = await db_session.execute(
+                select(VoiceCallSession.chat_id)
+                .order_by(desc(VoiceCallSession.join_time))
+                .limit(1)
+            )
+            return res.scalar()
+
+    @staticmethod
     async def delete_account(aid, uid):
         async with AsyncSessionLocal() as db_session:
             a = await db_session.get(TelegramAccount, aid)

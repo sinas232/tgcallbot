@@ -59,10 +59,13 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 def _parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run the production VoiceCallManager join for one account.")
-    parser.add_argument("--account", type=int, required=True,
-                        help="telegram_accounts.id")
-    parser.add_argument("--chat", required=True,
-                        help="chat id (-100…), @username or https://t.me/+invite")
+    parser.add_argument("--account", type=int, default=0,
+                        help="telegram_accounts.id (0 / omitted = pick an active "
+                             "account automatically, so the command has no "
+                             "placeholders to fill in)")
+    parser.add_argument("--chat", default="",
+                        help="chat id (-100…), @username or https://t.me/+invite "
+                             "(omitted = the chat of the most recent voice session)")
     parser.add_argument("--order", type=int, default=0,
                         help="order id to use for logging/state (default: 0, a "
                              "probe order that exists nowhere in the DB)")
@@ -70,6 +73,8 @@ def _parse_args(argv=None) -> argparse.Namespace:
                         help="how long to stay joined before leaving")
     parser.add_argument("--presence-only", action="store_true",
                         help="only count our accounts inside the call (no join)")
+    parser.add_argument("--auto", action="store_true",
+                        help="shorthand: account and chat both chosen from the DB")
     parser.add_argument("--direct", action="store_true",
                         help="A/B test: build the client with NO SOCKS5 proxy. If the "
                              "same account joins DIRECT and not through WARP, the tunnel "
@@ -77,6 +82,37 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--log-level", default="INFO",
                         help="log level for the manager's own diagnostics")
     return parser.parse_args(argv)
+
+
+async def _pick_account() -> int:
+    """An active account that actually has a session, highest id first.
+
+    The probe must be runnable with NO placeholders: the operator pastes two
+    commands and reads two verdicts. Picking the account here is also more
+    honest than asking for an id the operator has to look up in the panel.
+    """
+    try:
+        rows = await DatabaseManager.get_all_active_accounts(
+            int(getattr(Config, "BOT_ID", 1) or 1))
+    except Exception as exc:
+        print(f"  account lookup failed: {_fmt(exc)}")
+        return 0
+    usable = [r for r in rows or []
+              if (r.get("session_string") or "").strip() and r.get("id")]
+    if not usable:
+        return 0
+    usable.sort(key=lambda r: int(r.get("id") or 0), reverse=True)
+    return int(usable[0]["id"])
+
+
+async def _pick_chat() -> str:
+    """The chat of the most recent voice session, as a plain -100… id."""
+    try:
+        chat_id = await DatabaseManager.get_last_voice_chat_id()
+    except Exception as exc:
+        print(f"  chat lookup failed: {_fmt(exc)}")
+        return ""
+    return str(int(chat_id)) if chat_id else ""
 
 
 def _normalise_chat_target(target: str):
@@ -265,9 +301,17 @@ async def _probe(args) -> int:
           f"join_timeout={getattr(Config, 'VOICE_JOIN_MEDIA_TIMEOUT', '?')}s "
           f"proxy={_proxy_line(vcm_mod, _px)}")
 
-    row = await DatabaseManager.get_account_by_id(int(args.account))
+    account_id = int(args.account or 0)
+    if not account_id:
+        account_id = await _pick_account()
+        if not account_id:
+            print("  ERROR: no active account with a session in the DB — pass --account")
+            return 2
+        print(f"  account auto-selected: {account_id} (no --account given)")
+
+    row = await DatabaseManager.get_account_by_id(account_id)
     if not row:
-        print(f"  ERROR: account {args.account} not found in DB")
+        print(f"  ERROR: account {account_id} not found in DB")
         return 1
     print(f"  account {row.get('id')}: status={row.get('account_status')} "
           f"uid={row.get('user_id')} phone_ok={bool(row.get('phone_number'))}")
@@ -275,8 +319,8 @@ async def _probe(args) -> int:
     mgr = vcm_mod.VoiceCallManager()          # private instance, not the bot's
     try:
         pytg = await mgr._get_or_create_client(
-            order_id, int(args.account), row.get("session_string") or "")
-        app = mgr.pyrogram_clients.get(int(args.account))
+            order_id, account_id, row.get("session_string") or "")
+        app = mgr.pyrogram_clients.get(account_id)
         print(f"  engine ready: PyTgCalls={pytg is not None} client={app is not None}")
     except Exception as exc:
         print(f"  CLIENT/ENGINE FAILED: {_fmt(exc)}")
@@ -285,20 +329,29 @@ async def _probe(args) -> int:
         print("  CLIENT/ENGINE FAILED: no client/engine handle")
         return 1
 
+    chat_target = (args.chat or "").strip()
+    if not chat_target:
+        chat_target = await _pick_chat()
+        if not chat_target:
+            print("  ERROR: no recent voice chat in the DB — pass --chat")
+            await mgr._cleanup_client(account_id, order_id, force=True)
+            return 2
+        print(f"  chat auto-selected: {chat_target} (no --chat given)")
+
     try:
-        chat_id, chat = await _resolve_chat(app, args.chat)
+        chat_id, chat = await _resolve_chat(app, chat_target)
         print(f"  chat resolved: id={chat_id} type={getattr(chat, 'type', '?')}")
     except Exception as exc:
         print(f"  chat resolve FAILED: {_fmt(exc)}")
-        await mgr._cleanup_client(int(args.account), order_id, force=True)
+        await mgr._cleanup_client(account_id, order_id, force=True)
         return 1
 
-    await _presence_report(app, chat_id, int(args.account), order_id)
+    await _presence_report(app, chat_id, account_id, order_id)
 
     if args.presence_only:
         print("-" * 70)
         print("RESULT: presence sweep only (nothing was joined)")
-        await mgr._cleanup_client(int(args.account), order_id, force=True)
+        await mgr._cleanup_client(account_id, order_id, force=True)
         return 0
 
     try:
@@ -310,7 +363,7 @@ async def _probe(args) -> int:
     started = time.monotonic()
     try:
         ok, message = await mgr._join_call(
-            pytg, app, int(chat_id), int(args.account), order_id, str(chat_id))
+            pytg, app, int(chat_id), account_id, order_id, str(chat_id))
     except Exception as exc:
         ok, message = False, f"RAISED {_fmt(exc)}"
     print(f"  manager _join_call → ok={ok} msg={message!r} "
@@ -322,7 +375,7 @@ async def _probe(args) -> int:
         print(f"  staying {args.seconds:.0f}s to see if the transport survives…")
         await asyncio.sleep(max(0.0, args.seconds))
 
-    after = await _presence_report(app, chat_id, int(args.account), order_id)
+    after = await _presence_report(app, chat_id, account_id, order_id)
     try:
         if ok:
             await pytg.leave_call(int(chat_id))
@@ -330,7 +383,7 @@ async def _probe(args) -> int:
     except Exception as exc:
         print(f"  leave failed (non-fatal): {_fmt(exc)}")
     try:
-        await mgr._cleanup_client(int(args.account), order_id, force=True)
+        await mgr._cleanup_client(account_id, order_id, force=True)
     except Exception as exc:
         print(f"  cleanup failed (non-fatal): {_fmt(exc)}")
 

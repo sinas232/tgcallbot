@@ -74,11 +74,18 @@ class ProdJoinProbeTests(unittest.TestCase):
         self.assertTrue(args.presence_only)
         self.assertEqual(args.order, 1352)
 
-    def test_missing_chat_is_a_usage_error(self):
-        with self.assertRaises(SystemExit) as ctx:
-            with redirect_stderr(io.StringIO()):
-                self.mod._parse_args(["--account", "134"])
-        self.assertEqual(ctx.exception.code, 2)
+    def test_chat_and_account_are_optional_now(self):
+        """A pasted command must never contain a placeholder.
+
+        2026-11-30: `--account <ACC_ID> --chat <CHAT_ID>` reached bash as a
+        redirect and answered `syntax error near unexpected token 'newline'`.
+        Both arguments therefore default to "pick it from the DB".
+        """
+        args = self.mod._parse_args(["--account", "134"])
+        self.assertEqual(args.account, 134)
+        self.assertEqual(args.chat, "", "empty chat = the last voice chat in the DB")
+        auto = self.mod._parse_args([])
+        self.assertEqual(auto.account, 0, "0 = pick an active account automatically")
 
     def test_match_accounts_dict_rows(self):
         accounts = [

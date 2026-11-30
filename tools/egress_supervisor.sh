@@ -280,7 +280,7 @@ if [ "$MEDIA_BROKEN" = "1" ]; then
         echo "$(stamp) rung 1b: media routed around the tunnel" >> "$LOG"
         say "  applied. MTProto stays in WARP; only the media ranges go direct."
         say "  proof is a real join, not this probe:"
-        say "    docker exec $BOT_C $PYBIN tools/prod_join_probe.py --account <id> --chat <chat>"
+        say "    bash tools/media_ab.sh            (no ids needed)"
         exit 0
       fi
       say "  rung 1b failed (see $LOG)"
