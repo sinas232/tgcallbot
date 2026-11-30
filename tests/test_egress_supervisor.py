@@ -30,6 +30,13 @@ FAKE_DOCKER = textwrap.dedent("""\
     fi
     if [ "$1" = "exec" ]; then
       case "$*" in
+        *"cat data/media_outage.json"*)
+          if [ -n "${FAKE_OUTAGE_OPEN:-}" ]; then
+            printf '{"open": %s, "updated": %s}' "${FAKE_OUTAGE_OPEN}" \
+              "$(( $(date +%s) - ${FAKE_OUTAGE_AGE:-0} ))"
+            exit 0
+          fi
+          exit 1 ;;
         *media_diag.py*)
           printf '%s\\n' "  udp_dns_ok       = ${FAKE_UDP:-True}"
           printf '%s\\n' "  warp_mtu         = ${FAKE_MTU:-1280}"
@@ -271,6 +278,28 @@ class SupervisorLadderTests(_Base):
         proc = self._run(probe_rc="0", FAKE_MEDIA_RC="0")
         self.assertEqual(proc.returncode, 0)
         self.assertIn("TCP and the media path both work", proc.stdout)
+
+    def test_the_bot_s_media_outage_signal_reconnects_the_tunnel(self):
+        """2026-11-30: probes green, every join TimeoutError, accounts innocent."""
+        proc = self._run(probe_rc="0", FAKE_MEDIA_RC="0",
+                         FAKE_OUTAGE_OPEN="1", FAKE_OUTAGE_AGE="10")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("HOST-WIDE media outage", proc.stdout)
+        self.assertTrue((self.repo / "tools" / ".rung1").exists())
+        self.assertIn("canary", proc.stdout)
+        self.assertEqual(self._rung2(), "")
+
+    def test_a_stale_outage_file_from_an_old_incident_is_ignored(self):
+        proc = self._run(probe_rc="0", FAKE_MEDIA_RC="0",
+                         FAKE_OUTAGE_OPEN="1", FAKE_OUTAGE_AGE="3600")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertFalse((self.repo / "tools" / ".rung1").exists())
+
+    def test_force_reconnects_even_when_every_probe_here_is_green(self):
+        proc = self._run("--force", probe_rc="0", FAKE_MEDIA_RC="0")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertTrue((self.repo / "tools" / ".rung1").exists())
+        self.assertEqual(self._rung2(), "")
 
     def test_a_restarting_container_is_not_an_egress_failure(self):
         """A deploy recreates the bot: a probe that cannot run is not a verdict."""

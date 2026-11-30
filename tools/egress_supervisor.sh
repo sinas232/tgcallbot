@@ -31,6 +31,7 @@
 # USAGE
 #   bash tools/egress_supervisor.sh              # one round, verbose
 #   bash tools/egress_supervisor.sh --quiet      # only what went wrong (systemd/cron)
+#   bash tools/egress_supervisor.sh --force      # rung 1 now (the bot reported a media outage)
 #   bash tools/egress_supervisor.sh --escalate   # operator: recreate tunnel+bot now
 #   EGRESS_WARP_RUNG_AT=3 EGRESS_COOLDOWN_SECONDS=1800 bash tools/egress_supervisor.sh
 #   bash tools/install_egress_watchdog.sh        # run it every 2 minutes, forever
@@ -42,9 +43,11 @@ set -uo pipefail
 
 QUIET=0
 ESCALATE=0
+FORCE=0
 for _arg in "$@"; do
   case "$_arg" in
     --quiet|-q)   QUIET=1 ;;
+    --force)      FORCE=1 ;;      # rung 1 now, because the BOT says media is dead
     --escalate)   ESCALATE=1 ;;   # an operator who already knows: go to rung 2 now
   esac
 done
@@ -177,9 +180,35 @@ media_broken() {
   return "$rc"
 }
 
+# ── the BOT's own verdict ──────────────────────────────────────────────────
+# 2026-11-30 21:33: every account joined over a perfect TCP path and every join
+# died with `join_transport_failed ... TimeoutError`, while `media_diag` here
+# measured udp_dns_ok=True warp_mtu=1280 zombies=0. No probe on this host can
+# see that; the bot CAN, and services/media_outage.py writes it to
+# data/media_outage.json. When that file says "open", a dead tunnel is the
+# first thing to rule out — reconnect it (rung 1), never recreate (rung 2).
+BOT_OUTAGE=0
+OUTAGE_JSON="$(timeout -k 2 20 "$DOCKER" exec "$BOT_C" cat data/media_outage.json 2>/dev/null)"
+if [ -n "$OUTAGE_JSON" ]; then
+  read -r O_OPEN O_UPD <<<"$(printf '%s' "$OUTAGE_JSON" | "$PYBIN" -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("0 0"); raise SystemExit
+print(int(bool(d.get("open"))), int(float(d.get("updated") or 0)))' 2>/dev/null)"
+  if [ "${O_OPEN:-0}" = "1" ] && [ "$(( $(date +%s) - ${O_UPD:-0} ))" -le 300 ]; then
+    BOT_OUTAGE=1
+    say "the bot reports a HOST-WIDE media outage (fresh): TCP works, joins time out"
+  fi
+fi
+
 MEDIA_BROKEN=0
 if [ "$PROBE_RC" = "0" ]; then
-  if media_broken; then
+  if [ "$FORCE" = "1" ] || [ "$BOT_OUTAGE" = "1" ]; then
+    MEDIA_BROKEN=1
+    say "not declaring success: the media path is what the bot could not use"
+  elif media_broken; then
     echo "$(stamp) egress TCP OK, media path OK" >> "$LOG"
     printf '0' > "$STATE"
     say "egress OK — TCP and the media path both work, nothing to do"
@@ -217,6 +246,17 @@ run 400 bash tools/warp_diag.sh --quiet --repair >>"logs/egress_rung1.log" 2>&1 
 run 300 bash tools/warp_heal.sh --quiet >>"logs/egress_rung1.log" 2>&1 \
   || say "rung 1: warp_heal exited non-zero (see logs/egress_rung1.log)"
 sleep "${EGRESS_RUNG1_SETTLE_SECONDS:-12}"
+if [ "$BOT_OUTAGE" = "1" ]; then
+  # The tunnel was reconnected. Whether Telegram's media relay answers again can
+  # only be proven by a real join — the bot's canary does exactly that, once per
+  # VOICE_MEDIA_OUTAGE_CANARY_SECONDS.
+  printf '0' > "$STATE"
+  echo "$(stamp) host media outage: tunnel reconnected after $fails failure(s)" >> "$LOG"
+  say "tunnel reconnected. The bot's canary join (≤90s) is the proof, not this probe:"
+  say "  docker logs --tail 60 $BOT_C 2>&1 | grep -E 'MediaOutage|joined successfully'"
+  say "  or: bash tools/warp_diag.sh   (TCP)   + docker exec $BOT_C python3 tools/media_diag.py"
+  exit 0
+fi
 if [ "$MEDIA_BROKEN" = "1" ]; then
   if media_broken; then
     printf '0' > "$STATE"

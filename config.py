@@ -531,6 +531,20 @@ class Config:
     VOICE_MEDIA_BREAKER_SECONDS = int(os.getenv('VOICE_MEDIA_BREAKER_SECONDS', '240'))
     VOICE_MEDIA_BREAKER_MAX_SECONDS = int(os.getenv('VOICE_MEDIA_BREAKER_MAX_SECONDS', '900'))
     VOICE_MEDIA_BREAKER_RESET_SECONDS = int(os.getenv('VOICE_MEDIA_BREAKER_RESET_SECONDS', '1800'))
+    # Host-wide media outage (services/media_outage.py). The per-chat breaker
+    # above answers "this chat's media server is unreachable"; it cannot say
+    # "this host's WebRTC/UDP path to Telegram is dead" even when TWO chats and
+    # EVERY account fail identically while TCP is perfect (2026-11-30, orders
+    # 1544/1545). Two chats + three accounts in the window arms the global
+    # pause; one canary join per interval proves when the path is back.
+    VOICE_MEDIA_OUTAGE_ENABLED = os.getenv('VOICE_MEDIA_OUTAGE_ENABLED', 'true').strip().lower() in ('1', 'true', 'yes', 'on')
+    VOICE_MEDIA_OUTAGE_MIN_CHATS = int(os.getenv('VOICE_MEDIA_OUTAGE_MIN_CHATS', '2'))
+    VOICE_MEDIA_OUTAGE_MIN_ACCOUNTS = int(os.getenv('VOICE_MEDIA_OUTAGE_MIN_ACCOUNTS', '3'))
+    VOICE_MEDIA_OUTAGE_WINDOW_SECONDS = int(os.getenv('VOICE_MEDIA_OUTAGE_WINDOW_SECONDS', '600'))
+    VOICE_MEDIA_OUTAGE_SECONDS = int(os.getenv('VOICE_MEDIA_OUTAGE_SECONDS', '180'))
+    VOICE_MEDIA_OUTAGE_MAX_SECONDS = int(os.getenv('VOICE_MEDIA_OUTAGE_MAX_SECONDS', '900'))
+    VOICE_MEDIA_OUTAGE_RESET_SECONDS = int(os.getenv('VOICE_MEDIA_OUTAGE_RESET_SECONDS', '1800'))
+    VOICE_MEDIA_OUTAGE_CANARY_SECONDS = int(os.getenv('VOICE_MEDIA_OUTAGE_CANARY_SECONDS', '90'))
     # ── HOST HYGIENE TELEMETRY ──────────────────────────────────────────────
     # Unreaped children (ffmpeg/ntgcalls) show up as ZOMBIE processes. The boot
     # banner of the 1405-08-20 server reported 883 of them; they burn PID slots

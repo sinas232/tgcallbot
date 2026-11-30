@@ -1106,6 +1106,15 @@ class VoiceCallManager:
         self._strategy_cache: Dict[str, Dict] = {}
         self._strategy_lock = asyncio.Lock()
         self._load_strategy_cache()
+        # Cross-chat media breaker: the per-chat one cannot tell "this chat's
+        # media server is unreachable" from "this host's media path is dead".
+        # See services/media_outage.py (incident 2026-11-30 21:33, orders
+        # 1544/1545: two chats, every account, TimeoutError, TCP perfect).
+        try:
+            from services.media_outage import MediaOutageBreaker
+            self._media_outage = MediaOutageBreaker()
+        except Exception:  # pragma: no cover - the join path must not depend on it
+            self._media_outage = None
 
         try:
             self._log_dir = os.path.join(os.getcwd(), "logs")
@@ -1196,6 +1205,38 @@ class VoiceCallManager:
         except (TypeError, ValueError):
             return 0.0
 
+    def _note_host_media_outage(self, chat_id: int, account_id: Optional[int],
+                                message: str) -> None:
+        """Feed the cross-chat breaker and shout once when it opens.
+
+        This is the line the 2026-11-30 incident was missing: the bot knew
+        every join was failing on every account in two different chats and
+        still walked the next 33 accounts into the same wall.
+        """
+        if self._media_outage is None:
+            return
+        try:
+            opened = self._media_outage.note_failure(int(chat_id), account_id, message)
+        except Exception as exc:  # telemetry must never break the join path
+            logger.debug("media outage note failed: %r", exc)
+            return
+        if not opened:
+            return
+        status = self._media_outage.status()
+        logger.error(
+            "[MediaOutage] HOST-WIDE media outage: transport timeouts from %s "
+            "distinct chats / %s accounts — the accounts are fine, Telegram's "
+            "WebRTC/UDP relay is unreachable from this host while MTProto/TCP "
+            "still works. Pausing ALL voice joins for %ss (open #%s); one canary "
+            "join every %ss will test the path. Heal the tunnel with "
+            "`bash tools/egress_supervisor.sh --force` (or "
+            "`docker restart warp_container` only if that is not enough).",
+            len(status.get("chats") or []), len(status.get("accounts") or []),
+            status.get("blocked_seconds"), status.get("opens"),
+            getattr(Config, "VOICE_MEDIA_OUTAGE_CANARY_SECONDS", 90),
+        )
+        self._vc_event_log(None, account_id, "host_media_outage_open", status)
+
     def _schedule_media_probe(self, chat_id: int) -> None:
         """Run the read-only media diagnostics once per 5 minutes (best effort)."""
         try:
@@ -1259,6 +1300,8 @@ class VoiceCallManager:
                 "media_breaker_last_open": 0,
                 "media_breaker_until": 0,
             })
+            if self._media_outage is not None:
+                self._media_outage.note_success()
             self._save_strategy_cache()
             if had_breaker:
                 logger.info(
@@ -1278,6 +1321,7 @@ class VoiceCallManager:
         # the cooldown escalates on every reopen so an ongoing outage is not
         # retried every ~2 minutes for hours.
         if failure_class == FAILURE_NETWORK and self._is_transport_failure(message):
+            self._note_host_media_outage(chat_id, account_id, message)
             if self._note_media_transport_failure(key, policy, account_id, message, now):
                 self._save_strategy_cache()
                 return
@@ -5429,6 +5473,26 @@ class VoiceCallManager:
                 # immediately instead — the account keeps its attempt budget
                 # and the paused scheduler retries after the breaker.
                 blocked_for = await self._wait_for_join_strategy(int(chat_id))
+                if self._media_outage is not None and blocked_for <= 0:
+                    host_blocked, canary = self._media_outage.acquire(
+                        int(chat_id), account_id)
+                    if host_blocked > 0:
+                        msg = (
+                            "[MediaOutage] host-wide media outage: the WebRTC/UDP "
+                            f"path to Telegram is dead while TCP is fine "
+                            f"({int(host_blocked)}s left). Join deferred, account "
+                            "budget kept."
+                        )
+                        self._set_state(
+                            order_id, account_id, RETRY_PENDING, msg,
+                            {"failure_class": FAILURE_NETWORK},
+                        )
+                        logger.warning(
+                            "[MediaOutage] order=%s acc=%s chat=%s: join deferred, "
+                            "host-wide outage has %ss left (account budget kept)",
+                            order_id, account_id, int(chat_id), int(host_blocked),
+                        )
+                        return False, msg, int(chat_id)
                 if blocked_for > 0:
                     msg = (
                         f"Join media transport unavailable for chat {int(chat_id)} "

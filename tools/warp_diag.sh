@@ -202,7 +202,14 @@ set_mtu() {
                     [ -d /sys/class/net/$i ] || continue
                     cur=$(cat /sys/class/net/$i/mtu 2>/dev/null)
                     [ "$cur" = "'"$SAFE_MTU"'" ] && { echo "$i already '"$SAFE_MTU"'"; continue; }
-                    ip link set dev "$i" mtu '"$SAFE_MTU"' 2>&1 && echo "$i: mtu $cur -> '"$SAFE_MTU"'"
+                    if ip link set dev "$i" mtu '"$SAFE_MTU"' 2>/tmp/.mtuerr; then
+                      echo "$i: mtu $cur -> '"$SAFE_MTU"'"
+                    else
+                      # Prod 2026-11-30: `RTNETLINK answers: Operation not permitted`
+                      # — the container runs without NET_ADMIN, so the TUN MTU is
+                      # set by the image (it was already 1280). Not a failure.
+                      echo "$i: mtu stays $cur (cannot change it from here: $(cat /tmp/.mtuerr 2>/dev/null))"
+                    fi
                   done' 2>&1 | sed 's/^/    /'
 }
 probe_media() {
