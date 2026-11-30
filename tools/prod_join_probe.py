@@ -111,15 +111,60 @@ async def _pick_account() -> int:
     return int(usable[0]["id"])
 
 
-async def _pick_chat() -> str:
-    """The chat of the most recent voice session, as a plain -100… id."""
+async def _pick_chat(mgr, app) -> str:
+    """The most recent chat that THIS account can actually open AND that has a
+    live voice call.
+
+    On 2026-11-30 the first version trusted the newest row in
+    voice_call_sessions and the probe died with `400 CHANNEL_INVALID` before it
+    ever attempted a join — an inconclusive test that looked like a verdict.
+    A chat is only usable for this experiment when the account is still in it
+    (channels.GetChannels resolves) and Telegram currently shows a call; both
+    facts are checked here, and every rejection is printed with its reason.
+    """
     from database import DatabaseManager
     try:
-        chat_id = await DatabaseManager.get_last_voice_chat_id()
+        candidates = await DatabaseManager.get_recent_voice_chat_ids(limit=15)
     except Exception as exc:
         print(f"  chat lookup failed: {_fmt(exc)}")
         return ""
-    return str(int(chat_id)) if chat_id else ""
+    if not candidates:
+        print("  no chat in voice_call_sessions yet — pass --chat")
+        return ""
+
+    usable, no_call, unreadable = [], [], []
+    for cid in candidates:
+        try:
+            chat = await app.get_chat(int(cid))
+        except Exception as exc:
+            unreadable.append((cid, type(exc).__name__))
+            continue
+        title = (getattr(chat, "title", None) or "?")[:32]
+        try:
+            active = await mgr._has_active_voice_call(app, int(cid))
+        except Exception:
+            active = None
+        if active is False:
+            no_call.append((cid, title))
+            continue
+        usable.append((cid, title, active))
+        print(f"  candidate {cid} ({title}): resolves, call_active={active}")
+
+    for cid, err in unreadable[:5]:
+        print(f"  candidate {cid}: NOT usable for this account ({err}) — skipped")
+    for cid, title in no_call[:5]:
+        print(f"  candidate {cid} ({title}): no active voice call — skipped")
+
+    if not usable:
+        print("  no recent chat is joinable right now:")
+        print("    - every call that exists has ENDED (Telegram exposes no group call), or")
+        print("    - this account is no longer a member of those groups.")
+        print("  start a voice chat and re-run, or point at one: --chat -100…")
+        return ""
+
+    pick = usable[0]
+    print(f"  chat auto-selected: {pick[0]} ({pick[1]})")
+    return str(int(pick[0]))
 
 
 def _normalise_chat_target(target: str):
@@ -338,12 +383,12 @@ async def _probe(args) -> int:
 
     chat_target = (args.chat or "").strip()
     if not chat_target:
-        chat_target = await _pick_chat()
+        print("  chat: none given — looking for a live voice chat this account can open")
+        chat_target = await _pick_chat(mgr, app)
         if not chat_target:
-            print("  ERROR: no recent voice chat in the DB — pass --chat")
+            print("  ERROR: needs a live voice chat — pass --chat -100…")
             await mgr._cleanup_client(account_id, order_id, force=True)
             return 2
-        print(f"  chat auto-selected: {chat_target} (no --chat given)")
 
     try:
         chat_id, chat = await _resolve_chat(app, chat_target)

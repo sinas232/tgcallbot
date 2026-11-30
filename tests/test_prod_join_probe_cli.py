@@ -88,11 +88,7 @@ class ProdJoinProbeTests(unittest.TestCase):
         self.assertEqual(auto.account, 0, "0 = pick an active account automatically")
 
     def test_auto_pickers_import_their_dependencies(self):
-        """`NameError: DatabaseManager is not defined` reached production once.
-
-        The helpers are called from module scope, so they must import the DB
-        layer themselves instead of relying on _probe()'s local import.
-        """
+        """`NameError: DatabaseManager is not defined` reached production once."""
         import asyncio
         import types
 
@@ -108,8 +104,8 @@ class ProdJoinProbeTests(unittest.TestCase):
                 ]
 
             @staticmethod
-            async def get_last_voice_chat_id():
-                return -1001234567890
+            async def get_recent_voice_chat_ids(limit=15):
+                return [-100111]
 
         fake_db.DatabaseManager = _DB
         fake_cfg = types.ModuleType("config")
@@ -124,7 +120,6 @@ class ProdJoinProbeTests(unittest.TestCase):
         _sys.modules["database"], _sys.modules["config"] = fake_db, fake_cfg
         try:
             account = asyncio.run(self.mod._pick_account())
-            chat = asyncio.run(self.mod._pick_chat())
         finally:
             if old_db is not None:
                 _sys.modules["database"] = old_db
@@ -136,7 +131,85 @@ class ProdJoinProbeTests(unittest.TestCase):
                 _sys.modules.pop("config", None)
 
         self.assertEqual(account, 9, "highest id with a session, never the empty one")
-        self.assertEqual(chat, "-1001234567890")
+
+    def test_the_chat_picker_never_hands_over_a_dead_chat(self):
+        """`400 CHANNEL_INVALID` made the A/B test inconclusive on 2026-11-30."""
+        import asyncio
+        import types
+
+        fake_db = types.ModuleType("database")
+
+        class _DB:
+            @staticmethod
+            async def get_recent_voice_chat_ids(limit=15):
+                return [-1001208474120, -100999, -100555]
+
+        fake_db.DatabaseManager = _DB
+
+        class _Chat:
+            def __init__(self, title):
+                self.title = title
+
+        class _App:
+            async def get_chat(self, cid):
+                if cid == -1001208474120:
+                    raise RuntimeError("400 CHANNEL_INVALID")
+                return _Chat(f"chat {cid}")
+
+        class _Mgr:
+            async def _has_active_voice_call(self, app, cid):
+                return cid == -100555      # only this one still has a call
+
+        import sys as _sys
+        old_db = _sys.modules.get("database")
+        _sys.modules["database"] = fake_db
+        try:
+            picked = asyncio.run(self.mod._pick_chat(_Mgr(), _App()))
+        finally:
+            if old_db is not None:
+                _sys.modules["database"] = old_db
+            else:
+                _sys.modules.pop("database", None)
+
+        self.assertEqual(picked, "-100555",
+                         "the first chat that resolves AND has a live call")
+
+    def test_the_chat_picker_refuses_when_no_call_is_live(self):
+        import asyncio
+        import types
+
+        fake_db = types.ModuleType("database")
+
+        class _DB:
+            @staticmethod
+            async def get_recent_voice_chat_ids(limit=15):
+                return [-100999]
+
+        fake_db.DatabaseManager = _DB
+
+        class _Chat:
+            title = "ended call"
+
+        class _App:
+            async def get_chat(self, cid):
+                return _Chat()
+
+        class _Mgr:
+            async def _has_active_voice_call(self, app, cid):
+                return False
+
+        import sys as _sys
+        old_db = _sys.modules.get("database")
+        _sys.modules["database"] = fake_db
+        try:
+            picked = asyncio.run(self.mod._pick_chat(_Mgr(), _App()))
+        finally:
+            if old_db is not None:
+                _sys.modules["database"] = old_db
+            else:
+                _sys.modules.pop("database", None)
+
+        self.assertEqual(picked, "", "an ended call must never be used as a test target")
 
     def test_match_accounts_dict_rows(self):
         accounts = [

@@ -1472,6 +1472,24 @@ class DatabaseManager:
             return to_dict(await db_session.get(TelegramAccount, aid))
 
     @staticmethod
+    async def get_recent_voice_chat_ids(limit=15):
+        """Distinct chat ids from voice sessions, most recently tried first.
+
+        `CHANNEL_INVALID` on 2026-11-30 proved that the newest session id is not
+        necessarily a chat the account can still see (deleted group, left,
+        migrated). The probe walks this list and keeps the first one that both
+        resolves and has a LIVE voice call, instead of trusting one row.
+        """
+        async with AsyncSessionLocal() as db_session:
+            res = await db_session.execute(
+                select(VoiceCallSession.chat_id)
+                .group_by(VoiceCallSession.chat_id)
+                .order_by(func.max(VoiceCallSession.join_time).desc())
+                .limit(int(limit))
+            )
+            return [int(c) for c in res.scalars().all() if c]
+
+    @staticmethod
     async def get_last_voice_chat_id():
         """chat_id of the most recent voice session (None when there is none).
 

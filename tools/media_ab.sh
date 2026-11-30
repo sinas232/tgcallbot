@@ -55,7 +55,11 @@ run_probe "RUN 1/2 — WITH the tunnel (production path)" "${EXTRA[@]}"
 RC_TUNNEL=$?
 if [ "$RC_TUNNEL" = "2" ]; then
   say ""
-  say "SETUP: the probe could not even start (see the ERROR line above)."
+  say "SETUP: the probe could not start — most often because there is no LIVE"
+  say "  voice chat it can safely test, or the account cannot open those groups."
+  say "  read the candidate lines above; then either start a voice chat and"
+  say "  re-run, or point at one explicitly (a -100… id, or a t.me link):"
+  say "    bash tools/media_ab.sh --chat -1001234567890"
   exit 3
 fi
 
