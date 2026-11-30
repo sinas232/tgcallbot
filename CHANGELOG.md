@@ -9,6 +9,37 @@
 
 ---
 
+## join کار می‌کند — ولی گزارش «۰ اکانت داخل» دروغ بود (۱۴۰۵/۰۹/۱۰)
+
+<div dir="rtl">
+
+A/B واقعی روی پروداکشن:
+
+```
+RUN 1/2 با WARP  : manager _join_call → ok=True msg='Joined' (9.1s)
+RUN 2/2 --direct : manager _join_call → ok=True msg='Joined' (1.2s)
+group-call: listed=14 → listed=15        ← تلگرام اکانت را پذیرفت
+OUR accounts inside this call: 0         ← و گزارش خودمان گفت هیچ‌کس داخل نیست
+```
+
+علت: آن شمارش، participant های تلگرام را با `telegram_accounts.user_id`
+مقایسه می‌کرد؛ ولی آن ستون **id کاربرِ مشتری ربات** است (`uid=8`)، نه id
+تلگرامیِ خودِ اکانت. پس خروجی‌اش همیشه صفر بود — یک تشخیص که فقط می‌تواند
+صفر چاپ کند، دروغ است.
+
+اصلاح: `prod_join_probe.py` فقط از زبانِ همان سشنی حرف می‌زند که در دست دارد
+(`app.me.id` + `_is_in_voice_call(force_direct=True)`) و صریح می‌نویسد که
+حضور ۳۹ اکانت را نمی‌توان از یک سشن فهمید. `match_accounts` (با همان فرض
+غلط) deprecate شد.
+
+نکتهٔ مهم‌تر: **همین A/B ثابت کرد مسیر media سالم است** — هم با تونل هم
+بدون تونل join شد. پس آن سیلِ `TimeoutError` یک پنجرهٔ گذرا بود، نه یک باگ
+دائمی.
+
+</div>
+
+---
+
 ## تونل TCP را حمل می‌کند ولی پای WebRTC را نه — مسیر media از تونل بیرون می‌رود (۱۴۰۵/۰۹/۱۰)
 
 <div dir="rtl">

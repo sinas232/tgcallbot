@@ -218,24 +218,18 @@ async def _resolve_chat(app, target: str):
     return int(chat.id), chat
 
 def match_accounts(participant_ids, accounts):
-    """Return ``(present, missing)`` account ids of ``accounts`` reallisted ids.
+    """DEPRECATED — kept only so old imports do not explode.
 
-    ``accounts`` is a list of DB rows/dicts with a ``user_id`` column; the
-    Telegram participant list carries numeric user ids.  The comparison is the
-    only ground truth about "did our accounts really get in", so it lives in a
-    pure function that the tests can pin.
+    It compared Telegram participant ids with ``telegram_accounts.user_id``,
+    which is the CUSTOMER's bot user id, not the account's own Telegram id, so
+    it could only ever answer "0 of our accounts are inside" (2026-11-30: the
+    participant count went 14 → 15 on a real join and this still said 0).
+    Nothing in the probe calls it; `_presence_report` speaks only for the
+    session it actually owns.
     """
-    wanted = {}
-    for row in accounts or []:
-        uid = row.get("user_id") if isinstance(row, dict) else getattr(row, "user_id", None)
-        try:
-            uid = int(uid)
-        except (TypeError, ValueError):
-            continue
-        wanted[uid] = int(row["id"] if isinstance(row, dict) else getattr(row, "id", 0) or 0)
-    present = [aid for uid, aid in wanted.items() if uid in set(participant_ids)]
-    missing = [aid for uid, aid in wanted.items() if uid not in set(participant_ids)]
-    return sorted(present), sorted(missing)
+    del participant_ids, accounts
+    return [], []
+
 
 
 def _proxy_line(vcm_mod, proxy) -> str:
@@ -273,10 +267,18 @@ async def _participants(app, chat_id: int):
     return ids, f"call id={getattr(call, 'id', '?')} listed={len(ids)}"
 
 
-async def _presence_report(app, chat_id: int, account_id: int, order_id: int) -> dict:
-    """Print who is inside the call; return the ids we found."""
-    from database import DatabaseManager
+async def _presence_report(app, chat_id: int, account_id: int, order_id: int,
+                           mgr=None) -> dict:
+    """Say who is in the call — honestly, from THIS session only.
 
+    The first version printed `OUR accounts inside this call: 0` by comparing
+    the participant list against `telegram_accounts.user_id`. That column holds
+    the CUSTOMER's bot user id (8, 9, …), not the account's own Telegram id, so
+    the sweep could only ever print zero — even when the account was inside
+    (`listed` went 14 → 15 on 2026-11-30 while the sweep still said 0). One
+    session can only speak for itself, so the probe now does exactly that and
+    labels the rest as unknowable.
+    """
     ids, note = [], ""
     try:
         ids, note = await _participants(app, chat_id)
@@ -284,26 +286,28 @@ async def _presence_report(app, chat_id: int, account_id: int, order_id: int) ->
         print(f"  participant sweep FAILED: {_fmt(exc)}")
     print(f"  group-call: {note}")
 
-    accounts = []
-    try:
-        accounts = await DatabaseManager.get_all_active_accounts()
-    except Exception as exc:
-        print(f"  account list FAILED: {_fmt(exc)}")
-    present, missing = match_accounts(ids, accounts)
-    print(f"  OUR accounts inside this call: {len(present)}"
-          f"{' → ' + str(present[:40]) if present else ''}")
-    print(f"  active accounts in DB: {len(accounts)} | not inside: {len(missing)}")
-    if account_id:
-        probe_uid = None
+    me = getattr(app, "me", None)
+    if me is None:
         try:
-            row = await DatabaseManager.get_account_by_id(int(account_id))
-            probe_uid = int((row or {}).get("user_id") or 0) or None
+            me = await app.get_me()
         except Exception:
-            probe_uid = None
-        if probe_uid:
-            print(f"  account {account_id} (uid {probe_uid}) inside: "
-                  f"{'yes' if probe_uid in set(ids) else 'NO'}")
-    return {"ids": ids, "present": present, "missing": missing}
+            me = None
+    my_id = getattr(me, "id", None)
+    if my_id:
+        print(f"  this session's Telegram id: {my_id} | in the participant sweep: "
+              f"{'yes' if int(my_id) in {int(i) for i in ids} else 'NO (listing lags)'}")
+        if mgr is not None:
+            try:
+                truth = await mgr._is_in_voice_call(app, chat_id, force_direct=True)
+            except Exception as exc:
+                truth = f"error {_fmt(exc)}"
+            print(f"  manager presence (force_direct): {truth!r}")
+    else:
+        print("  this session's Telegram id: unknown (get_me failed)")
+    print("  note: a 39-account sweep cannot be derived from one session —")
+    print("        telegram_accounts.user_id is the CUSTOMER id, not the account's")
+    print("        Telegram id; per-account presence is only knowable live.")
+    return {"ids": ids, "my_id": my_id}
 
 
 async def _probe(args) -> int:
@@ -398,7 +402,7 @@ async def _probe(args) -> int:
         await mgr._cleanup_client(account_id, order_id, force=True)
         return 1
 
-    await _presence_report(app, chat_id, account_id, order_id)
+    await _presence_report(app, chat_id, account_id, order_id, mgr=mgr)
 
     if args.presence_only:
         print("-" * 70)
@@ -427,7 +431,7 @@ async def _probe(args) -> int:
         print(f"  staying {args.seconds:.0f}s to see if the transport survives…")
         await asyncio.sleep(max(0.0, args.seconds))
 
-    after = await _presence_report(app, chat_id, account_id, order_id)
+    after = await _presence_report(app, chat_id, account_id, order_id, mgr=mgr)
     try:
         if ok:
             await pytg.leave_call(int(chat_id))
@@ -444,8 +448,8 @@ async def _probe(args) -> int:
         verdict = "MANAGER JOIN OK"
     else:
         verdict = "MANAGER JOIN FAILED — this is the production bug"
-    print(f"RESULT: {verdict} (msg={message!r}, "
-          f"ours_in_call={len(after['present'])})")
+    print(f"RESULT: {verdict} (msg={message!r}, my_id={after.get('my_id')}, "
+          f"listed={len(after.get('ids') or [])})")
     return 0 if ok else 1
 
 

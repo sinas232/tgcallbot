@@ -211,22 +211,6 @@ class ProdJoinProbeTests(unittest.TestCase):
 
         self.assertEqual(picked, "", "an ended call must never be used as a test target")
 
-    def test_match_accounts_dict_rows(self):
-        accounts = [
-            {"id": 134, "user_id": 6566128890},
-            {"id": 135, "user_id": 111},
-            {"id": 136, "user_id": 222},
-            {"id": 137, "user_id": None},      # unusable row: ignored, not a crash
-        ]
-        present, missing = self.mod.match_accounts([6566128890, 222, 999], accounts)
-        self.assertEqual(present, [134, 136])
-        self.assertEqual(missing, [135])
-
-    def test_match_accounts_object_rows(self):
-        accounts = [SimpleNamespace(id=5, user_id=42), SimpleNamespace(id=6, user_id=7)]
-        present, missing = self.mod.match_accounts([42], accounts)
-        self.assertEqual((present, missing), ([5], [6]))
-
     def test_match_accounts_empty_input(self):
         self.assertEqual(self.mod.match_accounts([], None), ([], []))
         self.assertEqual(self.mod.match_accounts(None, []), ([], []))
@@ -243,6 +227,17 @@ class ProdJoinProbeTests(unittest.TestCase):
         self.assertEqual(self.mod._proxy_line(FakeVcm(False), None), "off")
         self.assertIn("preflight decides", self.mod._proxy_line(FakeVcm(False), proxy))
         self.assertIn("circuit=OPEN", self.mod._proxy_line(FakeVcm(True), proxy))
+
+    def test_presence_report_never_compares_the_customer_id(self):
+        """`user_id` is the CUSTOMER id; comparing it printed a permanent 0."""
+        import inspect
+        src = inspect.getsource(self.mod._presence_report)
+        for bad in ('row.get("user_id")', "row['user_id']", 'wanted[uid]'):
+            self.assertNotIn(bad, src,
+                             "telegram_accounts.user_id is the customer, not the "
+                             "account: comparing them can only ever print 0")
+        self.assertIn("force_direct=True", src,
+                      "the manager's own answer is the only per-chat truth here")
 
     def test_tool_is_executable_from_the_repo_root(self):
         self.assertTrue(os.access(MODULE_PATH, os.R_OK))
