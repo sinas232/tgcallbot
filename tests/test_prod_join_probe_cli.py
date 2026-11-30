@@ -87,6 +87,57 @@ class ProdJoinProbeTests(unittest.TestCase):
         auto = self.mod._parse_args([])
         self.assertEqual(auto.account, 0, "0 = pick an active account automatically")
 
+    def test_auto_pickers_import_their_dependencies(self):
+        """`NameError: DatabaseManager is not defined` reached production once.
+
+        The helpers are called from module scope, so they must import the DB
+        layer themselves instead of relying on _probe()'s local import.
+        """
+        import asyncio
+        import types
+
+        fake_db = types.ModuleType("database")
+
+        class _DB:
+            @staticmethod
+            async def get_all_active_accounts(bot_id=1):
+                return [
+                    {"id": 5, "session_string": ""},          # unusable
+                    {"id": 7, "session_string": "session-7"},
+                    {"id": 9, "session_string": "session-9"},
+                ]
+
+            @staticmethod
+            async def get_last_voice_chat_id():
+                return -1001234567890
+
+        fake_db.DatabaseManager = _DB
+        fake_cfg = types.ModuleType("config")
+
+        class _Cfg:
+            BOT_ID = 1
+
+        fake_cfg.Config = _Cfg
+
+        import sys as _sys
+        old_db, old_cfg = _sys.modules.get("database"), _sys.modules.get("config")
+        _sys.modules["database"], _sys.modules["config"] = fake_db, fake_cfg
+        try:
+            account = asyncio.run(self.mod._pick_account())
+            chat = asyncio.run(self.mod._pick_chat())
+        finally:
+            if old_db is not None:
+                _sys.modules["database"] = old_db
+            else:
+                _sys.modules.pop("database", None)
+            if old_cfg is not None:
+                _sys.modules["config"] = old_cfg
+            else:
+                _sys.modules.pop("config", None)
+
+        self.assertEqual(account, 9, "highest id with a session, never the empty one")
+        self.assertEqual(chat, "-1001234567890")
+
     def test_match_accounts_dict_rows(self):
         accounts = [
             {"id": 134, "user_id": 6566128890},

@@ -91,6 +91,12 @@ async def _pick_account() -> int:
     commands and reads two verdicts. Picking the account here is also more
     honest than asking for an id the operator has to look up in the panel.
     """
+    # Imported here, not at module scope: this file is also loaded by tests and
+    # by tools that must not need a DATABASE_URL just to read --help. The first
+    # version of this helper forgot the import and answered
+    # `NameError: name 'DatabaseManager' is not defined` on the server.
+    from config import Config
+    from database import DatabaseManager
     try:
         rows = await DatabaseManager.get_all_active_accounts(
             int(getattr(Config, "BOT_ID", 1) or 1))
@@ -107,6 +113,7 @@ async def _pick_account() -> int:
 
 async def _pick_chat() -> str:
     """The chat of the most recent voice session, as a plain -100… id."""
+    from database import DatabaseManager
     try:
         chat_id = await DatabaseManager.get_last_voice_chat_id()
     except Exception as exc:
