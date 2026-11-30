@@ -1094,6 +1094,8 @@ class VoiceCallManager:
 
         # Per-chat shared participant snapshot cache for the current monitor cycle
         self._participant_snapshot: Dict[int, Tuple[float, Optional[Set[int]]]] = {}
+        # One media-engine rebuild at a time (see reset_media_engines).
+        self._engine_reset_inflight: bool = False
         self._monitor_cycle_ts: float = 0.0
 
         # Cross-order, non-sensitive adaptive policy cache. It stores only
@@ -1210,6 +1212,108 @@ class VoiceCallManager:
         except (TypeError, ValueError):
             return 0.0
 
+    async def reset_media_engines(self, reason: str) -> Dict[str, int]:
+        """Rebuild the media engines — the one thing a restart used to do.
+
+        WHY (2026-11-30 / 2026-12-01)
+        ==============================
+        The joins kept timing out for hours; `systemctl restart`-ing the bot
+        made every order join instantly afterwards, with the tunnel untouched.
+        A restart changes one thing that no probe can measure: the NATIVE
+        ntgcalls/ffmpeg state inside this process. After a day of joins, leaves,
+        zombie reaps and cancelled wave tasks, that state stops completing the
+        WebRTC handshake while the network is perfectly fine
+        (`udp_dns_ok=True warp_mtu=1280 zombies=0 proxy_ok=True`,
+        `[VoiceNet] proxy ... CONNECT ok` for every account).
+
+        So the heal belongs here, not in a human: tear down the idle clients and
+        their PyTgCalls engines, drop every cached chat/call/presence view, and
+        let the next join build a fresh engine on the same session.
+
+        SAFETY
+        * Only accounts with NO live call are touched: presence is what the
+          customer pays for, and a joined account is never kicked by a reset.
+        * Bounded and idempotent: one reset at a time (`_engine_reset_inflight`);
+          a second request is ignored instead of stacking teardowns.
+        * Never raises: a failure leaves the previous state in place and is
+          reported as a number, so a bug here cannot take the voice stack down.
+        """
+        stats = {"candidates": 0, "closed": 0, "failed": 0, "skipped_live": 0}
+        if getattr(self, "_engine_reset_inflight", False):
+            return stats
+        self._engine_reset_inflight = True
+        try:
+            for account_id in list(self.clients.keys()):
+                stats["candidates"] += 1
+                try:
+                    if self._account_has_other_calls(account_id):
+                        stats["skipped_live"] += 1
+                        continue
+                except Exception:
+                    stats["skipped_live"] += 1
+                    continue
+                try:
+                    await self._cleanup_client(account_id, force=True)
+                    stats["closed"] += 1
+                except Exception as exc:
+                    stats["failed"] += 1
+                    logger.debug("[VoiceEngineReset] acc=%s teardown failed: %r",
+                                 account_id, exc)
+            # Cached views are keyed by chat, not by engine: after a rebuild they
+            # describe a process that no longer exists.
+            for name in ("_chat_info_cache", "_active_call_cache",
+                         "_participant_snapshot"):
+                cache = getattr(self, name, None)
+                try:
+                    cache.clear()
+                except Exception as exc:
+                    logger.debug("[VoiceEngineReset] %s not cleared: %r", name, exc)
+            try:
+                self._listener_bindings.clear()
+            except Exception as exc:
+                logger.debug("[VoiceEngineReset] listener bindings not cleared: %r",
+                             exc)
+            logger.error(
+                "[VoiceEngineReset] %s: rebuilt the media stack in place — "
+                "closed=%s skipped_live=%s failed=%s (a restart used to be the "
+                "only cure; the next join builds a fresh engine)",
+                reason, stats["closed"], stats["skipped_live"], stats["failed"],
+            )
+            self._vc_event_log(None, None, "media_engines_reset", {
+                "reason": reason, **stats,
+            })
+        finally:
+            self._engine_reset_inflight = False
+        return stats
+
+    def _schedule_engine_reset(self, reason: str) -> None:
+        """Run reset_media_engines() once, in the background, from a join path."""
+        if getattr(self, "_engine_reset_inflight", False):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _run() -> None:
+            try:
+                await self.reset_media_engines(reason)
+            except Exception as exc:            # pragma: no cover - defensive
+                logger.debug("[VoiceEngineReset] failed: %r", exc)
+
+        try:
+            task = loop.create_task(_run())
+
+            def _consume(_t: asyncio.Task) -> None:
+                try:
+                    _t.exception()
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+            task.add_done_callback(_consume)
+        except Exception as exc:
+            logger.debug("[VoiceEngineReset] could not schedule the reset: %r", exc)
+
     def _note_host_media_outage(self, chat_id: int, account_id: Optional[int],
                                 message: str) -> None:
         """Feed the cross-chat breaker and shout once when it opens.
@@ -1241,6 +1345,9 @@ class VoiceCallManager:
             getattr(Config, "VOICE_MEDIA_OUTAGE_CANARY_SECONDS", 90),
         )
         self._vc_event_log(None, account_id, "host_media_outage_open", status)
+        # A restart was the only thing that ever cured this class. Do the same
+        # thing in place: rebuild the native media engines (idle accounts only).
+        self._schedule_engine_reset("host-wide media outage")
 
     def _schedule_media_probe(self, chat_id: int) -> None:
         """Run the read-only media diagnostics once per 5 minutes (best effort)."""
