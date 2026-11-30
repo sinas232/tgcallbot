@@ -102,7 +102,7 @@ fi
 pct "4. media path (UDP egress, tunnel MTU, zombies, proxy)"
 MEDIA="$(timeout -k 5 90 "$DOCKER" exec "$BOT_C" "$PYBIN" tools/media_diag.py 2>&1 || true)"
 if [ -n "$MEDIA" ]; then
-  printf '%s\n' "$MEDIA" | grep -E '^  (udp_dns_ok|warp_mtu|zombies|proxy_ok)' | sed 's/^/  /' | while read -r l; do say "$l"; done
+  printf '%s\n' "$MEDIA" | grep -E '^  (udp_dns_ok|warp_mtu|zombies|proxy_ok)' | sed 's/^/  /' | while IFS= read -r l; do say "$l"; done
   printf '%s\n' "$MEDIA" | grep -qi 'udp_dns_ok *= *False' \
     && problem "UDP egress is blocked inside the bot" "bash tools/egress_supervisor.sh --force"
   printf '%s\n' "$MEDIA" | grep -Eq 'warp_mtu *= *1[4-9][0-9][0-9]' \
@@ -161,7 +161,11 @@ fi
 if [ "$FIX" = "1" ]; then
   line "VERDICT: $PROBLEMS problem(s) — running the healing ladder now"
   if [ -f "$REPO/tools/egress_supervisor.sh" ]; then
-    bash "$REPO/tools/egress_supervisor.sh" --force || true
+    # NOT --force: the supervisor must still decide for itself. Its rungs run
+    # when its own probes fail or when the bot's outage file says the media
+    # path is unusable — a health check that keeps reporting a false alarm
+    # must not keep reconnecting a perfectly good tunnel.
+    bash "$REPO/tools/egress_supervisor.sh" || true
     line "  re-run: bash tools/voice_health.sh"
   else
     line "  tools/egress_supervisor.sh missing — nothing to run"

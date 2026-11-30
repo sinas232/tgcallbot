@@ -98,7 +98,7 @@ bash tools/voice_health.sh --fix
 ```bash
 bash tools/warp_diag.sh            # حکم: TUNNEL_DOWN / WARP_DROPS_TELEGRAM / …
 bash tools/warp_diag.sh --repair   # درمان: WireGuard، registration، endpoint
-bash tools/egress_supervisor.sh --force
+bash tools/egress_supervisor.sh
 docker exec telegram_bot_container python3 tools/net_check.py --timeout 3
 ```
 

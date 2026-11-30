@@ -155,32 +155,32 @@ fi
 say ""
 case "$verdict" in
   TUNNEL_UP)
-    say "VERDICT: the tunnel carries traffic (warp=on)."
+    say "VERDICT: TUNNEL_UP — the tunnel carries traffic (warp=on)."
     say "  If the bot still reports NO EGRESS, the SOCKS5 listener inside the"
     say "  container is the problem, not WARP: tools/net_check.py decides."
     exit 0 ;;
   NO_REGISTRATION)
-    say "VERDICT: the WARP client has no valid registration."
+    say "VERDICT: NO_REGISTRATION — the WARP client has no valid registration."
     say "  cure: bash $0 --repair     (registers again, then connects)" ;;
   DISCONNECTED)
-    say "VERDICT: warp-cli is not connected."
+    say "VERDICT: DISCONNECTED — warp-cli is not connected."
     say "  cure: bash $0 --repair     (connect, then fall back to another endpoint)" ;;
   TUNNEL_DOWN)
-    say "VERDICT: warp-cli believes it is connected, but no traffic leaves (warp!=on)."
+    say "VERDICT: TUNNEL_UP_NO_TRAFFIC — warp-cli believes it is connected, but no traffic leaves (warp!=on)."
     say "  That is the endpoint being unreachable/blocked. cure: bash $0 --repair" ;;
   WARP_DROPS_TELEGRAM)
-    say "VERDICT: WARP carries traffic (warp=on) but DROPS Telegram."
+    say "VERDICT: WARP_DROPS_TELEGRAM — WARP carries traffic (warp=on) but DROPS Telegram."
     say "  General HTTPS works, every Telegram DC fails — the classic MASQUE /"
     say "  HTTP3 behaviour. cure: bash $0 --repair   (it switches the tunnel"
     say "  protocol to WireGuard first, which carries MTProto)" ;;
   MEDIA_PATH_BROKEN)
-    say "VERDICT: Telegram TCP is fine, the MEDIA path is not — every join will"
+    say "VERDICT: MEDIA_PATH_BROKEN — Telegram TCP is fine, the MEDIA path is not; every join will"
     say "  time out with 'join_transport_failed ... TimeoutError' while the"
     say "  accounts are perfectly healthy."
     say "  measured: udp_dns_ok=${UDP_OK:-?} warp_mtu=${MEDIA_MTU:-?} zombies=${ZOMBIES:-?}"
     say "  cure: bash $0 --repair   (sets the tunnel MTU to ${SAFE_MTU} and retries)" ;;
   *)
-    say "VERDICT: could not measure. Read the three lines above." ;;
+    say "VERDICT: UNKNOWN — could not measure. Read the three lines above." ;;
 esac
 
 [ "$REPAIR" = "1" ] || { say ""; say "  (read-only; add --repair to fix it here)"; exit 1; }

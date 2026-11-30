@@ -66,6 +66,9 @@ FAKE_WARP_DIAG = textwrap.dedent("""\
     exit 0
     """)
 
+
+REAL_WARP_DIAG = (ROOT / "tools" / "warp_diag.sh")
+
 FAKE_SUPERVISOR = "#!/usr/bin/env bash\necho \"$*\" > \"$FAKE_MARK\"\nexit 0\n"
 
 
@@ -136,7 +139,21 @@ class VoiceHealthTests(unittest.TestCase):
     def test_fix_runs_the_existing_ladder_not_new_magic(self):
         proc = self._run("--fix", FAKE_OUTAGE="true")
         self.assertTrue(self.mark.exists(), "--fix must call egress_supervisor.sh")
-        self.assertIn("--force", self.mark.read_text())
+        self.assertNotIn("--force", self.mark.read_text(),
+                         "the supervisor must still decide for itself")
+
+    def test_the_real_warp_diag_prints_a_machine_readable_verdict(self):
+        """2026-11-30: health said UNKNOWN while warp_diag was healthy.
+
+        The script printed `VERDICT: the tunnel carries traffic (warp=on).`
+        with no code, so any parser asked for a token and got nothing.
+        """
+        import re
+        text = REAL_WARP_DIAG.read_text(encoding="utf-8")
+        codes = set(re.findall(r'VERDICT: ([A-Z][A-Z_]{2,})', text))
+        for expected in ("TUNNEL_UP", "NO_REGISTRATION", "DISCONNECTED",
+                         "WARP_DROPS_TELEGRAM", "MEDIA_PATH_BROKEN", "UNKNOWN"):
+            self.assertIn(expected, codes, f"{expected} must be printed as a token")
 
     def test_the_media_path_verdict_from_warp_diag_is_used(self):
         proc = self._run(FAKE_WARP_VERDICT="MEDIA_PATH_BROKEN")

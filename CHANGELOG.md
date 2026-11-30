@@ -9,6 +9,37 @@
 
 ---
 
+## health گفت UNKNOWN در حالی که همه‌چیز سالم بود (۱۴۰۵/۰۹/۱۰)
+
+<div dir="rtl">
+
+`voice_health.sh` روی پروداکشن:
+
+```
+  3. egress (TCP/MTCP through the tunnel)
+    verdict: UNKNOWN
+    3b. api.telegram.org : reachable (HTTP 302)
+    3c. media path … : udp_dns_ok=True warp_mtu=1280 zombies=0
+```
+
+علت: `warp_diag.sh` حکم را به‌صورت متن انسانی چاپ می‌کرد
+(`VERDICT: the tunnel carries traffic (warp=on).`) و کدِ ماشینی
+(`TUNNEL_UP`/`MEDIA_PATH_BROKEN`/…) را بیرون نمی‌داد، پس هر پارسر یک
+توکن می‌خواست و هیچ نمی‌گرفت.
+
+اصلاح:
+
+* هر حکمِ `warp_diag.sh` حالا با کد شروع می‌شود:
+  `VERDICT: TUNNEL_UP — the tunnel carries traffic (warp=on).`
+* `voice_health.sh --fix` دیگر `--force` نمی‌زند: خودِ supervisor تصمیم
+  می‌گیرد (probeهایش + فایلِ حکمِ ربات). قبلاً یک هشدارِ کاذب باعث
+  reconnectِ تونلِ سالم می‌شد.
+* تست: کدهای حکم باید واقعاً در اسکریپت چاپ شوند.
+
+</div>
+
+---
+
 ## «ری‌استارت که بزنی درست می‌شود» — پس همان کار را داخلِ خودِ ربات انجام بده (۱۴۰۵/۰۹/۱۰)
 
 <div dir="rtl">
