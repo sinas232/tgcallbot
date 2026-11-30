@@ -9,6 +9,33 @@
 
 ---
 
+## probe جملهٔ «خراب است» را درست قبل از «Joined» چاپ می‌کرد (۱۴۰۵/۰۹/۱۰)
+
+<div dir="rtl">
+
+خروجی `tools/media_ab.sh` روی پروداکشن، با هر دو اجرا موفق:
+
+```
+  host: udp_dns_ok=True … | UDP egress works, so the media path fails elsewhere…
+  manager _join_call → ok=True msg='Joined' (9.1s)
+```
+
+جملهٔ تشخیصی در **حالت سالم** هم چاپ می‌شد، چون شرطش فقط
+`udp_dns_ok=True` بود. نتیجه: اپراتور یاد می‌گرفت به probe بی‌اعتماد باشد.
+
+اصلاح:
+
+* متنِ حالت سالم دیگر ادعای خرابی نمی‌کند؛ می‌گوید «این همان چیزی است که
+  یک اجرای سالم هم نشان می‌دهد» و برای حکم، `tools/media_ab.sh` را نام می‌برد.
+* توصیهٔ MTU قبلاً `ip link set … mtu 1280` بود — که **داخل این کانتینر
+  کار نمی‌کند** (`Operation not permitted`, چون NET_ADMIN ندارد). حالا
+  `bash tools/warp_diag.sh --repair` را می‌گوید و توضیح می‌دهد که اگر هسته
+  اجازه نداد، MTU باید روی **هاست** ست شود.
+
+</div>
+
+---
+
 ## health گفت UNKNOWN در حالی که همه‌چیز سالم بود (۱۴۰۵/۰۹/۱۰)
 
 <div dir="rtl">

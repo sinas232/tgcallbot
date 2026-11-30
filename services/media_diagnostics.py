@@ -333,17 +333,27 @@ def verdict(report: Dict[str, Any]) -> str:
                 "cannot work; fix the provider/host firewall or the WARP path "
                 "before blaming accounts.")
     if mtu is not None and int(mtu) >= WARP_SUSPICIOUS_MTU:
+        # 2026-11-30: `ip link set` inside this container returns
+        # "Operation not permitted" (no NET_ADMIN), so pointing the operator at
+        # the bare command sent them into a dead end. warp_diag.sh does the
+        # only thing that works from here (reconnect + a best-effort MTU set)
+        # and says so when the kernel refuses.
         return (f"WARP MTU is {mtu} (>= {WARP_SUSPICIOUS_MTU}); large DTLS packets "
-                f"are likely dropped. Try `ip link set <warp-iface> mtu "
-                f"{WARP_SAFE_MTU}` in a no-order window.")
+                f"are likely dropped -> run `bash tools/warp_diag.sh --repair` "
+                f"(it reconnects the tunnel and sets mtu {WARP_SAFE_MTU}; if the "
+                f"container has no NET_ADMIN it says so and the mtu must be set "
+                f"on the host instead) in a no-order window.")
     if isinstance(zombies, int) and zombies >= 100:
         return (f"{zombies} zombie process(es): unreaped ffmpeg/ntgcalls children "
                 "burn PID slots; recreate the bot container / reboot the host "
                 "while no order is running.")
     if udp is True:
-        return ("UDP egress works, so the media path fails elsewhere: check the "
-                "WARP tunnel health and whether the voice chat is still active "
-                "on Telegram's side.")
+        # This branch also runs during a *successful* join, so it must not
+        # claim a failure: on 2026-11-30 the probe printed "the media path
+        # fails elsewhere" immediately before `ok=True msg='Joined'`.
+        return ("UDP egress works (that is also what a healthy run looks like); "
+                "if a join still times out it is the tunnel or the chat itself, "
+                "not the accounts -> `bash tools/media_ab.sh` decides which.")
     return "Diagnostics inconclusive; run `python tools/check_udp.py` manually."
 
 

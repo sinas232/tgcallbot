@@ -139,6 +139,22 @@ class VerdictTests(unittest.TestCase):
         text = diag.verdict({"udp_dns_ok": True, "warp_mtu": 1280, "zombies": 0})
         self.assertIn("UDP egress works", text)
 
+    def test_the_healthy_verdict_does_not_claim_a_failure(self):
+        """2026-11-30: this line printed right before `ok=True msg='Joined'`.
+
+        A diagnosis that reads "the media path fails elsewhere" while the join
+        succeeds teaches the operator to distrust the probe.
+        """
+        text = diag.verdict({"udp_dns_ok": True, "warp_mtu": 1280, "zombies": 0})
+        self.assertNotIn("fails elsewhere", text)
+        self.assertIn("healthy run", text)
+
+    def test_the_mtu_cure_is_a_command_that_can_actually_run(self):
+        """`ip link set` in this container is "Operation not permitted"."""
+        text = diag.verdict({"udp_dns_ok": True, "warp_mtu": 1500, "zombies": 0})
+        self.assertIn("warp_diag.sh --repair", text)
+        self.assertIn("host", text)
+
     def test_report_line_is_greppable_and_has_no_secrets(self):
         line = diag.format_report({"udp_dns_ok": True, "warp_mtu": 1280,
                                    "zombies": 2, "ffmpeg_children": 1})
