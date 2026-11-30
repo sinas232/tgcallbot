@@ -9,6 +9,42 @@
 
 ---
 
+## TCP سالم بود، media مرده — و هیچ‌کس MTU را درمان نمی‌کرد (۱۴۰۵/۰۹/۱۰)
+
+<div dir="rtl">
+
+۳۰ نوامبر ۲۱:۳۳، سفارش‌های ۱۵۴۴ و ۱۵۴۵: هر اکانت
+`[VoiceNet] proxy=127.0.0.1:1080 reaches Telegram (SOCKS5 CONNECT ok)` و بعد
+هر join:
+
+```
+[VoiceJoinDiag] event=join_transport_failed presence=absent detail='TimeoutError'
+[MediaTransport] join media transport failed (account=152, 1/3 distinct accounts)
+[HostHealth] reaped 4 zombie child process(es) left by ffmpeg/ntgcalls
+```
+
+یعنی MTProto/TCP سالم و **WebRTC/DTLS (UDP)** مرده. علتِ کلاسیک: MTU تونل.
+TCP با MSS clamping از MTU بزرگ رد می‌شود، ولی DTLS نمی‌شود و بی‌صدا drop
+می‌شود — همان چیزی که `services/media_diagnostics.py` با
+`WARP_SUSPICIOUS_MTU = 1420` و `WARP_SAFE_MTU = 1280` می‌شناسد، ولی تا امروز
+فقط **خواندن** بلد بود، نه درمان.
+
+**حالا:**
+
+* `tools/warp_diag.sh` مرحلهٔ ۳ج را دارد: `media_diag.py` داخل ربات
+  (`udp_dns_ok`, `warp_mtu`, `zombies`)؛ حکمِ `MEDIA_PATH_BROKEN` وقتی TCP
+  سالم و media خراب است؛ و `--repair` اول **MTU را روی ۱۲۸۰ می‌گذارد**
+  (`ip link set dev warp mtu 1280` داخل کانتینر warp)، بعد اگر لازم شد
+  disconnect/connect — بدون هیچ ریاستارتی از ربات.
+* `tools/egress_supervisor.sh` دیگر با `net_check` سبز اعلام پایان نمی‌کند:
+  media را هم می‌پرسد، و برای این خرابی فقط rung 1 (MTU) را می‌زند —
+  rung 2 (بازسازی) را عمداً رد می‌کند، چون کانتینرِ نو همان MTU معیوب را
+  برمی‌گرداند.
+
+</div>
+
+---
+
 ## یک دروغِ کوچک در تشخیص: پورت ۴۴۳ تلگرام TLS نیست (۱۴۰۵/۰۹/۰۸ ز)
 
 <div dir="rtl">

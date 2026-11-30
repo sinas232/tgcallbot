@@ -29,6 +29,16 @@ FAKE_DOCKER = textwrap.dedent("""\
       exit 0
     fi
     if [ "$1" = "exec" ]; then
+      case "$*" in
+        *media_diag.py*)
+          printf '%s\\n' "  udp_dns_ok       = ${FAKE_UDP:-True}"
+          printf '%s\\n' "  warp_mtu         = ${FAKE_MTU:-1280}"
+          printf '%s\\n' "  zombies          = 0"
+          if [ "${FAKE_MEDIA_HEALS:-0}" = "1" ] && [ -f "$FAKE_REPO/tools/.rung1" ]; then
+            exit 0
+          fi
+          exit "${FAKE_MEDIA_RC:-0}" ;;
+      esac
       printf '%s\\n' "  direct:"
       printf '%s\\n' "    DC1  TIMEOUT"
       printf '%s\\n' "  proxy 127.0.0.1:1080: greeting=ok"
@@ -75,8 +85,9 @@ class _Base(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _run(self, *args, probe_rc="1"):
+    def _run(self, *args, probe_rc="1", **env):
         self.env["FAKE_PROBE_RC"] = probe_rc
+        self.env.update({k: str(v) for k, v in env.items()})
         return subprocess.run(["bash", str(self.repo / "tools" / "egress_supervisor.sh"), *args],
                               capture_output=True, text=True, env=self.env, timeout=120)
 
@@ -236,6 +247,30 @@ class SupervisorLadderTests(_Base):
         proc = self._run()
         self.assertIn("waiting for rung 2", proc.stdout)
         self.assertEqual(self._rung2(), "")
+
+    def test_tcp_ok_but_media_dead_is_not_done(self):
+        """2026-11-30 21:33: every account `CONNECT ok`, every join TimeoutError."""
+        proc = self._run(probe_rc="0", FAKE_MEDIA_RC="1")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("MEDIA path is BROKEN", proc.stdout)
+        self.assertNotIn("nothing to do", proc.stdout)
+        self.assertTrue((self.repo / "tools" / ".rung1").exists(),
+                         "the MTU repair lives in rung 1")
+        self.assertIn("STILL broken", proc.stdout)
+        self.assertEqual(self._rung2(), "",
+                         "recreating containers cannot raise the tunnel MTU")
+
+    def test_a_media_fault_is_healed_in_place_without_a_recreate(self):
+        proc = self._run(probe_rc="0", FAKE_MEDIA_RC="1", FAKE_MEDIA_HEALS="1")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("MEDIA path is BROKEN", proc.stdout)
+        self.assertIn("healed in place", proc.stdout)
+        self.assertEqual(self._rung2(), "", "no container was recreated")
+
+    def test_both_paths_fine_is_the_only_green(self):
+        proc = self._run(probe_rc="0", FAKE_MEDIA_RC="0")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("TCP and the media path both work", proc.stdout)
 
     def test_a_restarting_container_is_not_an_egress_failure(self):
         """A deploy recreates the bot: a probe that cannot run is not a verdict."""

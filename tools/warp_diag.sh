@@ -44,6 +44,8 @@ for _arg in "$@"; do
 done
 
 WARP_C="${WARP_DIAG_CONTAINER:-warp_container}"
+BOT_C="${WARP_DIAG_BOT_CONTAINER:-telegram_bot_container}"
+SAFE_MTU="${WARP_DIAG_SAFE_MTU:-1280}"
 DOCKER="${WARP_DIAG_DOCKER:-docker}"
 SOCKS="${WARP_DIAG_SOCKS:-127.0.0.1:1080}"
 SETTLE="${WARP_DIAG_SETTLE_SECONDS:-8}"
@@ -107,6 +109,23 @@ esac
 say "  3b. api.telegram.org    : $([ "$tg_http_ok" = 1 ] && echo "reachable (HTTP $TG_HTTPS)" || echo "FAILED ($TG_HTTPS)")"
 say "      DC1 443 via SOCKS5  : $([ "$tg_dc_ok" = 1 ] && echo "CONNECT ok (MTProto, not TLS)" || echo "FAILED ($TG_DC)")"
 
+# ── 3c. the MEDIA path: TCP can be perfect while WebRTC is dead ────────────
+# 2026-11-30 21:33: `[VoiceNet] proxy ... CONNECT ok` on every account, and
+# every join died with
+#     [VoiceJoinDiag] event=join_transport_failed presence=absent
+#     detail='TimeoutError: TimeoutError'
+# MTProto goes over TCP and survives a too-large tunnel MTU (MSS clamping);
+# WebRTC/DTLS does not, so the join times out while "egress" looks green.
+# tools/media_diag.py measures exactly that: UDP egress, the TUN's MTU, zombies.
+MEDIA_OUT="$(timeout -k 5 90 "$DOCKER" exec "$BOT_C" python3 tools/media_diag.py 2>&1)"
+MEDIA_RC=$?
+UDP_OK="$(printf '%s\n' "$MEDIA_OUT" | sed -n 's/^ *udp_dns_ok *= *//p' | head -n 1)"
+MEDIA_MTU="$(printf '%s\n' "$MEDIA_OUT" | sed -n 's/^ *warp_mtu *= *//p' | head -n 1)"
+ZOMBIES="$(printf '%s\n' "$MEDIA_OUT" | sed -n 's/^ *zombies *= *//p' | head -n 1)"
+say "  3c. media path (udp/mtu) : udp_dns_ok=${UDP_OK:-?} warp_mtu=${MEDIA_MTU:-?} zombies=${ZOMBIES:-?} (exit $MEDIA_RC)"
+MEDIA_BROKEN=0
+[ "$MEDIA_RC" = "1" ] && MEDIA_BROKEN=1
+
 # ── 4. verdict ─────────────────────────────────────────────────────────────
 verdict=""
 case "$STATUS$REG" in
@@ -129,9 +148,9 @@ if [ -z "$verdict" ]; then
     *)         verdict="TUNNEL_DOWN" ;;
   esac
 fi
-case "$HEALTH" in
-  unhealthy|starting) [ "$verdict" = "TUNNEL_UP" ] || verdict="${verdict:-}";;
-esac
+if [ "$MEDIA_BROKEN" = "1" ] && [ "$verdict" = "TUNNEL_UP" ]; then
+  verdict="MEDIA_PATH_BROKEN"
+fi
 
 say ""
 case "$verdict" in
@@ -154,6 +173,12 @@ case "$verdict" in
     say "  General HTTPS works, every Telegram DC fails — the classic MASQUE /"
     say "  HTTP3 behaviour. cure: bash $0 --repair   (it switches the tunnel"
     say "  protocol to WireGuard first, which carries MTProto)" ;;
+  MEDIA_PATH_BROKEN)
+    say "VERDICT: Telegram TCP is fine, the MEDIA path is not — every join will"
+    say "  time out with 'join_transport_failed ... TimeoutError' while the"
+    say "  accounts are perfectly healthy."
+    say "  measured: udp_dns_ok=${UDP_OK:-?} warp_mtu=${MEDIA_MTU:-?} zombies=${ZOMBIES:-?}"
+    say "  cure: bash $0 --repair   (sets the tunnel MTU to ${SAFE_MTU} and retries)" ;;
   *)
     say "VERDICT: could not measure. Read the three lines above." ;;
 esac
@@ -171,6 +196,47 @@ probe_trace() {
             --socks5-hostname "$SOCKS" https://api.telegram.org/ 2>&1)"
   case "$code" in 000|""|*[!0-9]*) return 1 ;; *) TRACE="api.telegram.org HTTP $code"; return 0 ;; esac
 }
+
+set_mtu() {
+  wexec 30 sh -c 'for i in CloudflareWARP warp wgcf; do
+                    [ -d /sys/class/net/$i ] || continue
+                    cur=$(cat /sys/class/net/$i/mtu 2>/dev/null)
+                    [ "$cur" = "'"$SAFE_MTU"'" ] && { echo "$i already '"$SAFE_MTU"'"; continue; }
+                    ip link set dev "$i" mtu '"$SAFE_MTU"' 2>&1 && echo "$i: mtu $cur -> '"$SAFE_MTU"'"
+                  done' 2>&1 | sed 's/^/    /'
+}
+probe_media() {
+  local out
+  out="$(timeout -k 5 90 "$DOCKER" exec "$BOT_C" python3 tools/media_diag.py 2>&1)"
+  local rc=$?
+  printf '%s\n' "$out" | sed -n 's/^ *\(udp_dns_ok\|warp_mtu\|zombies\) *= */    \1=/p' | head -n 3
+  return "$rc"
+}
+
+if [ "$verdict" = "MEDIA_PATH_BROKEN" ]; then
+  say "  step 1: tunnel MTU -> ${SAFE_MTU} (TCP survives a big MTU; DTLS does not)"
+  set_mtu
+  sleep 3
+  if probe_media; then
+    say "  HEALED: the media path answers again (TCP was never the problem)"
+    exit 0
+  fi
+  say "  MTU alone did not fix it — reconnecting the tunnel"
+  wexec 40 warp-cli --accept-tos disconnect >/dev/null 2>&1
+  sleep 2
+  wexec 40 warp-cli --accept-tos connect >/dev/null 2>&1
+  sleep "$SETTLE"
+  set_mtu
+  sleep 3
+  if probe_media; then
+    say "  HEALED after reconnect + MTU"
+    exit 0
+  fi
+  say "  STILL BROKEN: the media path is not an MTU problem from here."
+  say "    next: docker exec $BOT_C python3 tools/media_diag.py   (full report)"
+  say "          docker exec $WARP_C warp-cli --accept-tos status"
+  exit 1
+fi
 
 if [ "$verdict" = "WARP_DROPS_TELEGRAM" ]; then
   say "  step 1: tunnel protocol -> WireGuard (MASQUE/HTTP3 drops MTProto)"
@@ -197,6 +263,10 @@ wexec 40 warp-cli --accept-tos connect 2>&1 | tail -n 3 | sed 's/^/    /'
 sleep "$SETTLE"
 if probe_trace; then
   say "  HEALED: ${TRACE}"
+  if [ "$MEDIA_BROKEN" = "1" ]; then
+    say "  ...but the media path was broken too; setting the MTU as well"
+    set_mtu
+  fi
   exit 0
 fi
 

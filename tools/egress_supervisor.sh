@@ -164,16 +164,39 @@ case "$PROBE_RC" in
      ;;
 esac
 
+# TCP can be perfect while the MEDIA path is dead: on 2026-11-30 21:33 every
+# account logged `[VoiceNet] proxy ... CONNECT ok` and every join died with
+# `join_transport_failed ... TimeoutError`, because MTProto rides TCP (and
+# survives a big tunnel MTU) while WebRTC/DTLS does not. "egress OK" must not
+# mean "we are done" unless the media path answers too.
+media_broken() {
+  local out rc
+  out="$(timeout -k 5 90 "$DOCKER" exec "$BOT_C" "$PYBIN" tools/media_diag.py 2>&1)"
+  rc=$?
+  printf '%s\n' "$out" | sed -n 's/^ *\(udp_dns_ok\|warp_mtu\|zombies\) *= */  \1=/p' | head -n 3
+  return "$rc"
+}
+
+MEDIA_BROKEN=0
 if [ "$PROBE_RC" = "0" ]; then
-  echo "$(stamp) egress OK (failures reset from $fails)" >> "$LOG"
-  printf '0' > "$STATE"
-  say "egress OK — path to Telegram works, nothing to do"
-  exit 0
+  if media_broken; then
+    echo "$(stamp) egress TCP OK, media path OK" >> "$LOG"
+    printf '0' > "$STATE"
+    say "egress OK — TCP and the media path both work, nothing to do"
+    exit 0
+  else
+    MEDIA_BROKEN=1
+    say "egress TCP is OK but the MEDIA path is BROKEN — every join will time out"
+    say "  with 'join_transport_failed ... TimeoutError' while the accounts are fine"
+    printf '0' > "$STATE"
+  fi
 fi
 
 fails=$((fails + 1))
 printf '%s' "$fails" > "$STATE"
-if [ "$HUNG" = "1" ]; then
+if [ "$MEDIA_BROKEN" = "1" ]; then
+  :
+elif [ "$HUNG" = "1" ]; then
   printf '%s\n' "$VERDICT" | tail -n 4 | sed 's/^/  /'
 else
   say "egress DOWN — probe exited $PROBE_RC (consecutive failure #$fails)"
@@ -194,6 +217,16 @@ run 400 bash tools/warp_diag.sh --quiet --repair >>"logs/egress_rung1.log" 2>&1 
 run 300 bash tools/warp_heal.sh --quiet >>"logs/egress_rung1.log" 2>&1 \
   || say "rung 1: warp_heal exited non-zero (see logs/egress_rung1.log)"
 sleep "${EGRESS_RUNG1_SETTLE_SECONDS:-12}"
+if [ "$MEDIA_BROKEN" = "1" ]; then
+  if media_broken; then
+    printf '0' > "$STATE"
+    echo "$(stamp) media path healed in place (MTU) after $fails failure(s)" >> "$LOG"
+    say "healed in place — the media path answers again and the bot was never restarted"
+    exit 0
+  fi
+  say "rung 1 did not fix the media path — STILL broken (failure #$fails)"
+  exit 1
+fi
 VERDICT="$(probe)"
 PROBE_RC=$?
 if [ "$PROBE_RC" = "0" ]; then
@@ -206,6 +239,12 @@ say "rung 1 did not help — the path is STILL down (failure #$fails)"
 fi
 
 # ── 3. rung 2: recreate tunnel + bot, idle-gated, cooled down ──────────────
+if [ "$MEDIA_BROKEN" = "1" ]; then
+  say "rung 2 skipped: recreating containers cannot raise the tunnel MTU —"
+  say "  run it by hand if you disagree: bash tools/warp_diag.sh --repair"
+  exit 1
+fi
+
 FORCE_RUNG2=0
 [ "$ESCALATE" = "1" ] && FORCE_RUNG2=1
 [ "$HUNG" = "1" ] && FORCE_RUNG2=1
