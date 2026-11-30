@@ -70,6 +70,10 @@ def _parse_args(argv=None) -> argparse.Namespace:
                         help="how long to stay joined before leaving")
     parser.add_argument("--presence-only", action="store_true",
                         help="only count our accounts inside the call (no join)")
+    parser.add_argument("--direct", action="store_true",
+                        help="A/B test: build the client with NO SOCKS5 proxy. If the "
+                             "same account joins DIRECT and not through WARP, the tunnel "
+                             "is what breaks the media leg (tools/media_route_direct.sh)")
     parser.add_argument("--log-level", default="INFO",
                         help="log level for the manager's own diagnostics")
     return parser.parse_args(argv)
@@ -236,6 +240,17 @@ async def _probe(args) -> int:
     print("=" * 70)
     print("PRODUCTION JOIN PROBE (VoiceCallManager path)")
     print("=" * 70)
+    if getattr(args, "direct", False):
+        # A/B: the SAME production join, but the Pyrogram client — and therefore
+        # its PyTgCalls engine — connects straight out instead of through the
+        # WARP SOCKS5. Everything else (fingerprint, silence rules, presence
+        # verification) stays production. This is the only honest way to tell
+        # "the chat/accounts are wrong" from "the tunnel eats the media leg".
+        vcm_mod._voice_proxy_config = lambda: None
+        print("  MODE: --direct (no SOCKS5): compares the join WITHOUT the tunnel.")
+        print("        If this joins and the proxied run did not, run:")
+        print("          bash tools/media_route_direct.sh --apply")
+        print("        (keeps MTProto inside WARP, sends only the media ranges direct)")
     try:
         _px = vcm_mod._voice_proxy_config()
     except Exception:

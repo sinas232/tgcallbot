@@ -267,6 +267,28 @@ class SupervisorLadderTests(_Base):
         self.assertEqual(self._rung2(), "",
                          "recreating containers cannot raise the tunnel MTU")
 
+    def test_rung_1b_routes_media_around_the_tunnel_when_asked(self):
+        """Opt-in: the tunnel is fine, the media leg is not."""
+        route = self.repo / "tools" / "media_route_direct.sh"
+        route.write_text('#!/usr/bin/env bash\necho "$*" >> "$FAKE_REPO/tools/.rung1b"\n'
+                         'exit 0\n', encoding="utf-8")
+        os.chmod(route, 0o755)
+        proc = self._run(probe_rc="0", FAKE_MEDIA_RC="1", EGRESS_MEDIA_ROUTE_APPLY="1")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("rung 1b", proc.stdout)
+        self.assertTrue((self.repo / "tools" / ".rung1b").exists())
+        self.assertEqual(self._rung2(), "")
+
+    def test_rung_1b_never_runs_unless_enabled(self):
+        route = self.repo / "tools" / "media_route_direct.sh"
+        route.write_text("#!/usr/bin/env bash\ntouch \"$FAKE_REPO/tools/.rung1b\"\n",
+                         encoding="utf-8")
+        os.chmod(route, 0o755)
+        proc = self._run(probe_rc="0", FAKE_MEDIA_RC="1")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertFalse((self.repo / "tools" / ".rung1b").exists(),
+                         "host routing must never change by accident")
+
     def test_a_media_fault_is_healed_in_place_without_a_recreate(self):
         proc = self._run(probe_rc="0", FAKE_MEDIA_RC="1", FAKE_MEDIA_HEALS="1")
         self.assertEqual(proc.returncode, 0, proc.stdout)

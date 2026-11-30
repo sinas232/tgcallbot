@@ -9,6 +9,41 @@
 
 ---
 
+## تونل TCP را حمل می‌کند ولی پای WebRTC را نه — مسیر media از تونل بیرون می‌رود (۱۴۰۵/۰۹/۱۰)
+
+<div dir="rtl">
+
+بعد از deploy و `--force` همهٔ probeها سبز بودند:
+
+```
+egress_supervisor --force → "healed in place — the media path answers again"
+media_diag                → udp_dns_ok=True warp_mtu=1280 zombies=0 proxy_ok=True
+```
+
+ولی join واقعی هنوز `TimeoutError` می‌داد. یعنی هیچ probeی — DNS، MTU، TCP،
+reconnect — این خرابی را نمی‌بیند: **WARP سیگنالینگ TCP را حمل می‌کند و
+دست‌دادنِ UDP/DTLS را کامل نمی‌کند.**
+
+دو ابزار اضافه شد:
+
+* `tools/prod_join_probe.py --direct` — همان join واقعیِ production، ولی
+  بدون SOCKS5. یک اکانت، دو اجرا (با تونل / بدون تونل) = پاسخ قطعی به این
+  سؤال که مقصر تونل است یا چت/اکانت.
+* `tools/media_route_direct.sh` — درمان: با `nsenter` به netns مشترکِ
+  warp/bot می‌رود و برای محدوده‌های media تلگرام (`91.108.4.0/22`،
+  `91.108.56.0/22`، `95.161.64.0/20`) یک `ip rule`+`ip route` در table ۱۰۰
+  می‌گذارد تا از پل docker و uplink خود هاست بیرون بروند. **MTProto همان
+  داخل WARP می‌ماند** (دلیل وجود پروکسی). پیش‌فرض `--dry-run`، با `--apply`
+  و `--revert` و `--status`.
+* `egress_supervisor.sh` گامِ اختیاری **rung 1b** گرفت:
+  `EGRESS_MEDIA_ROUTE_APPLY=1` ⇒ وقتی reconnect تونل، media را برنگرداند،
+  مسیر media از تونل بیرون برده می‌شود (عمداً opt-in، چون routing هاست را
+  عوض می‌کند).
+
+</div>
+
+---
+
 ## دو چت، ۳۹ اکانت، یک TimeoutError — و هیچ بریکری که بگوید «هاست خراب است» (۱۴۰۵/۰۹/۱۰)
 
 <div dir="rtl">

@@ -32,6 +32,10 @@
 #   bash tools/egress_supervisor.sh              # one round, verbose
 #   bash tools/egress_supervisor.sh --quiet      # only what went wrong (systemd/cron)
 #   bash tools/egress_supervisor.sh --force      # rung 1 now (the bot reported a media outage)
+#   EGRESS_MEDIA_ROUTE_APPLY=1 bash tools/egress_supervisor.sh --force
+#        adds rung 1b: when the tunnel reconnects but the media path stays dead,
+#        send Telegram's media ranges around the tunnel (tools/media_route_direct.sh);
+#        MTProto keeps using WARP. Opt-in, because it changes host routing.
 #   bash tools/egress_supervisor.sh --escalate   # operator: recreate tunnel+bot now
 #   EGRESS_WARP_RUNG_AT=3 EGRESS_COOLDOWN_SECONDS=1800 bash tools/egress_supervisor.sh
 #   bash tools/install_egress_watchdog.sh        # run it every 2 minutes, forever
@@ -263,6 +267,26 @@ if [ "$MEDIA_BROKEN" = "1" ]; then
     echo "$(stamp) media path healed in place (MTU) after $fails failure(s)" >> "$LOG"
     say "healed in place — the media path answers again and the bot was never restarted"
     exit 0
+  fi
+  # ── rung 1b: the tunnel is fine and the media leg still is not ───────────
+  # 2026-11-30: a fresh WARP relay did not change the join outcome, while the
+  # TCP path stayed perfect. The remaining honest cure is to stop putting the
+  # UDP/WebRTC leg inside the tunnel: MTProto keeps using the SOCKS5 (that is
+  # why WARP is here), the media ranges leave through the host.
+  if [ "${EGRESS_MEDIA_ROUTE_APPLY:-0}" = "1" ]; then
+    if [ -f "$REPO/tools/media_route_direct.sh" ]; then
+      say "rung 1b: sending Telegram's media ranges around the tunnel"
+      if bash "$REPO/tools/media_route_direct.sh" --apply >>"$LOG" 2>&1; then
+        echo "$(stamp) rung 1b: media routed around the tunnel" >> "$LOG"
+        say "  applied. MTProto stays in WARP; only the media ranges go direct."
+        say "  proof is a real join, not this probe:"
+        say "    docker exec $BOT_C $PYBIN tools/prod_join_probe.py --account <id> --chat <chat>"
+        exit 0
+      fi
+      say "  rung 1b failed (see $LOG)"
+    else
+      say "  rung 1b skipped: tools/media_route_direct.sh is not deployed"
+    fi
   fi
   say "rung 1 did not fix the media path — STILL broken (failure #$fails)"
   exit 1
