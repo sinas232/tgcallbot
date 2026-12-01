@@ -31,7 +31,11 @@
 #   bash tools/redeploy_bot.sh                 # detached; prints the log path
 #   bash tools/redeploy_bot.sh --foreground    # for a tmux/screen session
 #   bash tools/redeploy_bot.sh --no-reset      # recreate only (code already synced)
-#   bash tools/redeploy_bot.sh --wait 180      # longer proof window
+#   bash tools/redeploy_bot.sh --wait 180      # block until a VERDICT (refused /
+#                                              # incomplete / done) and exit with it
+#   bash tools/redeploy_bot.sh --status        # what is running NOW (StartedAt,
+#                                              # commit marker from THIS boot)
+#   bash tools/redeploy_bot.sh --detach        # fire and forget (default)
 #   BOT_REDEPLOY_CONTAINER=bot bash tools/redeploy_bot.sh
 #
 # EXIT CODES
@@ -51,6 +55,8 @@ POLL="${BOT_REDEPLOY_POLL:-10}"
 DETACH=1
 RESET=1
 FORCE_RESET=0
+WAIT_MODE=0          # 0 = return immediately after detaching, 1 = block until it finishes
+STATUS_ONLY=0
 
 # `$0` may be a RELATIVE path ("tools/redeploy_bot.sh") and we `cd "$REPO"`
 # below: the detached child would then be started with a path that no longer
@@ -65,7 +71,9 @@ while [ $# -gt 0 ]; do
     --foreground)   DETACH=0 ;;
     --no-reset)     RESET=0 ;;
     --force-reset)  FORCE_RESET=1 ;;
-    --wait)         WAIT="${2:?--wait needs seconds}"; shift ;;
+    --detach)       WAIT_MODE=0 ;;
+    --status)       STATUS_ONLY=1 ;;
+    --wait)         WAIT="${2:?--wait needs seconds}"; WAIT_MODE=1; shift ;;
     -h|--help)      sed -n '2,42p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (try --help)" >&2; exit 3 ;;
   esac
@@ -76,6 +84,68 @@ run() { timeout -k 5 30 "$@"; }
 
 cd "$REPO" 2>/dev/null || { echo "ERROR: $REPO not found"; exit 3; }
 
+# ── 1. never recreate under a live order ───────────────────────────────────
+# Defined once and called TWICE: in the foreground before detaching, and again
+# by the detached child (the lock makes the second check cheap). 2026-12-01:
+# the guard used to live only in the child, so a refusal at 16:11 printed
+# nothing to the operator — they "deployed", verified against the OLD process
+# for an hour, and kept debugging code that had never been installed.
+preflight() {
+  gate="$("$DOCKER" inspect -f '{{.State.Status}}' "$CONTAINER" 2>/dev/null)"
+  if [ -z "$gate" ]; then
+    echo "REFUSED: no container '$CONTAINER' (wrong name? docker ps -a)"
+    return 2
+  fi
+  if [ "$gate" = "running" ]; then
+    out="$(run "$DOCKER" exec "$CONTAINER" "$PYBIN" tools/voice_idle_gate.py 2>&1)"
+    rc=$?
+    if [ "$rc" = "127" ]; then
+      out="$(run "$DOCKER" exec "$CONTAINER" python tools/voice_idle_gate.py 2>&1)"
+      rc=$?
+    fi
+    echo "idle gate: ${out:-<no output>}"
+    if [ "$rc" = "3" ]; then
+      cat <<'EOT'
+
+REFUSED: a paid order is being served right now, and recreating the bot kills
+every live voice session. Queue it for the next idle window instead:
+
+    bash tools/deploy_voice_fix.sh --apply --wait-idle 3600 --detach
+    # or re-run this script when the gate says IDLE
+
+EOT
+      return 2
+    fi
+    if [ "$rc" != "0" ]; then
+      echo "REFUSED: the gate could not answer (exit $rc) — treat it as busy."
+      return 2
+    fi
+  else
+    echo "idle gate: skipped (container is '$gate', nothing is being served)"
+  fi
+  return 0
+}
+
+# ── --status: what is ACTUALLY running right now ────────────────────────────
+# 2026-12-01: `docker logs --tail 300 | grep -m1 "running commit"` printed
+# nothing and that looked like a failed deploy. The marker is written ONCE at
+# startup, so on a 22-hour-old container it is nowhere near the tail — and the
+# real question ("did the recreate happen at all?") is answered by StartedAt.
+if [ "$STATUS_ONLY" = "1" ]; then
+  started="$(run "$DOCKER" inspect -f '{{.State.StartedAt}}' "$CONTAINER" 2>/dev/null)"
+  echo "container      : $(run "$DOCKER" inspect -f 'status={{.State.Status}} started={{.State.StartedAt}} restarts={{.RestartCount}}' "$CONTAINER" 2>/dev/null || echo missing)"
+  echo "repo HEAD      : $("$GIT" rev-parse --short HEAD 2>/dev/null || echo '?')"
+  echo "origin/$BRANCH: $("$GIT" rev-parse --short "origin/$BRANCH" 2>/dev/null || echo 'not fetched')"
+  if [ -n "$started" ] && [ "$started" != "<no value>" ]; then
+    marker="$(run "$DOCKER" logs --since "$started" --tail 400 "$CONTAINER" 2>&1 | grep -m1 'running commit' || true)"
+  else
+    marker="$(run "$DOCKER" logs --tail 400 "$CONTAINER" 2>&1 | grep -m1 'running commit' || true)"
+  fi
+  echo "running commit : ${marker:-not found since start — read the log}"
+  echo "uptime         : $(uptime 2>/dev/null | sed 's/^ *//')"
+  exit 0
+fi
+
 # ── detached mode: re-exec under setsid with its own log ────────────────────
 if [ "$DETACH" = "1" ] && [ "${BOT_REDEPLOY_DETACHED:-0}" != "1" ]; then
   mkdir -p logs
@@ -84,12 +154,54 @@ if [ "$DETACH" = "1" ] && [ "${BOT_REDEPLOY_DETACHED:-0}" != "1" ]; then
   for arg in "${ORIG_ARGS[@]}"; do
     case "$arg" in --foreground) ;; *) ARGS+=("$arg") ;; esac
   done
+  # The guards run HERE, in the operator's foreground: a refusal must be seen,
+  # not buried in a log file the operator will not read for another hour.
+  preflight || exit $?
   BOT_REDEPLOY_DETACHED=1 setsid nohup bash "$SELF" --foreground ${ARGS[@]+"${ARGS[@]}"} \
       >"$LOG" 2>&1 </dev/null &
-  echo "detached: pid $!  (survives this SSH session)"
+  child=$!
+  echo "detached: pid $child  (survives this SSH session)"
   echo "log:      $REPO/$LOG"
-  echo "follow:   tail -f $REPO/$LOG"
-  exit 0
+  if [ "$WAIT_MODE" != "1" ]; then
+    echo "read it:  tail -n 60 $REPO/$LOG     (bounded, never a following stream)"
+    echo "or wait:  bash $SELF --wait ${WAIT}"
+    exit 0
+  fi
+  # ── --wait: block HERE until the child reaches a verdict ────────────────
+  # Detaching is right for the recreate; returning "0" without saying whether
+  # it happened is not. 2026-12-01: the operator re-ran a deploy, got exit 0
+  # from a detached child that had REFUSED at the gate, verified nothing, and
+  # spent an hour debugging a build that was never installed.
+  echo
+  echo "waiting up to ${WAIT}s for that deploy to reach a verdict ..."
+  deadline=$(( $(date +%s) + WAIT + 90 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if grep -qE 'DONE:|INCOMPLETE|REFUSED|ERROR:' "$LOG" 2>/dev/null; then
+      break
+    fi
+    if ! kill -0 "$child" 2>/dev/null && ! grep -qE 'DONE:|INCOMPLETE|REFUSED|ERROR:' "$LOG" 2>/dev/null; then
+      sleep 1
+    fi
+    sleep 3
+  done
+  echo
+  echo "=== $LOG (last 30 lines) =============================================="
+  tail -n 30 "$LOG" 2>/dev/null
+  echo "======================================================================"
+  if grep -q 'DONE:' "$LOG" 2>/dev/null; then
+    echo "RESULT: the deployment finished and proved itself."
+    exit 0
+  fi
+  if grep -q 'INCOMPLETE' "$LOG" 2>/dev/null; then
+    echo "RESULT: the recreate happened but the proof did not complete — read the log above."
+    exit 1
+  fi
+  if grep -q 'REFUSED' "$LOG" 2>/dev/null; then
+    echo "RESULT: REFUSED (nothing was recreated). Reason is in the log above."
+    exit 2
+  fi
+  echo "RESULT: no verdict yet — the deploy is still running. Read the log above."
+  exit 1
 fi
 
 # Even in the foreground, keep a file: the terminal can vanish mid-recreate.
@@ -111,46 +223,14 @@ exec 9>>"$LOCK" || { echo "ERROR: cannot open $LOCK"; exit 3; }   # >> : opening
 if ! flock -n 9; then
   holder="$(cat "$LOCK" 2>/dev/null)"
   echo "REFUSED: another redeploy already holds $LOCK (${holder:-pid unknown})."
-  echo "          tail -f $(ls -t logs/redeploy-*.log 2>/dev/null | head -n 1)"
+  echo "          tail -n 60 $(ls -t logs/redeploy-*.log 2>/dev/null | head -n 1)"
   exit 2
 fi
 printf '%s\n' "pid $$ since $(date -u +%FT%TZ)" > "$LOCK"   # safe: we hold the lock
 
 echo "redeploy_bot $(date -u +%FT%TZ)  repo=$REPO branch=$BRANCH"
 
-# ── 1. never recreate under a live order ───────────────────────────────────
-gate="$("$DOCKER" inspect -f '{{.State.Status}}' "$CONTAINER" 2>/dev/null)"
-if [ -z "$gate" ]; then
-  echo "REFUSED: no container '$CONTAINER' (wrong name? docker ps -a)"
-  exit 2
-fi
-if [ "$gate" = "running" ]; then
-  out="$(run "$DOCKER" exec "$CONTAINER" "$PYBIN" tools/voice_idle_gate.py 2>&1)"
-  rc=$?
-  if [ "$rc" = "127" ]; then
-    out="$(run "$DOCKER" exec "$CONTAINER" python tools/voice_idle_gate.py 2>&1)"
-    rc=$?
-  fi
-  echo "idle gate: ${out:-<no output>}"
-  if [ "$rc" = "3" ]; then
-    cat <<'EOT'
-
-REFUSED: a paid order is being served right now, and recreating the bot kills
-every live voice session. Queue it for the next idle window instead:
-
-    bash tools/deploy_voice_fix.sh --apply --wait-idle 3600 --detach
-    # or re-run this script when the gate says IDLE
-
-EOT
-    exit 2
-  fi
-  if [ "$rc" != "0" ]; then
-    echo "REFUSED: the gate could not answer (exit $rc) — treat it as busy."
-    exit 2
-  fi
-else
-  echo "idle gate: skipped (container is '$gate', nothing is being served)"
-fi
+preflight || exit $?
 
 # ── 2. sync the tree, without eating local work ────────────────────────────
 if [ "$RESET" = "1" ]; then

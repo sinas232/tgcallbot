@@ -33,7 +33,11 @@ FAKE_DOCKER = textwrap.dedent(
     case "$cmd" in
       inspect)
         [ "${FAKE_STATE:-running}" = "missing" ] && exit 1
-        printf '%s\\n' "${FAKE_STATE:-running}"
+        case "$*" in
+          *status=*)   printf '%s\\n' "status=${FAKE_STATE:-running} started=${FAKE_STARTED:-2026-12-01T16:46:00.000000000Z} restarts=0" ;;
+          *StartedAt*) printf '%s\\n' "${FAKE_STARTED:-2026-12-01T16:46:00.000000000Z}" ;;
+          *)           printf '%s\\n' "${FAKE_STATE:-running}" ;;
+        esac
         ;;
       exec)
         printf '%s\\n' "${FAKE_GATE:-IDLE-GATE: IDLE — no running order, safe to restart}"
@@ -285,7 +289,8 @@ class RedeployTests(unittest.TestCase):
         source = SCRIPT.read_text(encoding="utf-8")
         self.assertIn("setsid nohup", source)
         self.assertIn("survives this SSH session", source)
-        self.assertIn("tail -f", source)
+        self.assertNotIn("tail -f", source, "a following stream holds the terminal")
+        self.assertIn("tail -n 60", source)
 
     def test_every_compose_and_docker_call_is_bounded(self):
         source = SCRIPT.read_text(encoding="utf-8")
@@ -319,3 +324,83 @@ class RedeployTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ApparentDeployTests(unittest.TestCase):
+    """2026-12-01: "we deployed" — and the container had not restarted at all.
+
+    Two independent defects produced that:
+
+      1. the live-order guard lived ONLY in the detached child, so a REFUSED
+         deploy printed nothing in the operator's shell and exited 0;
+      2. verification used `docker logs --tail 300 | grep -m1 "running commit"`,
+         but that marker is written once at startup — on a 22-hour-old container
+         it is nowhere near the tail, so "no output" was read as "no deploy".
+
+    The parent now runs the guards in the foreground, `--wait` blocks until the
+    child reaches a verdict, and `--status` answers "what is running?" from
+    StartedAt plus the marker read from THIS boot.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.repo = base / "repo"
+        (self.repo / "logs").mkdir(parents=True)
+        (self.repo / "docker-compose.yml").write_text("services: {}\n")
+        self.calls = base / "calls.log"
+        self.calls.write_text("", encoding="utf-8")
+        for name, body in (("docker", FAKE_DOCKER), ("git", FAKE_GIT)):
+            path = base / name
+            path.write_text(body, encoding="utf-8")
+            path.chmod(0o755)
+        self.env = {
+            **os.environ,
+            "BOT_REDEPLOY_REPO": str(self.repo),
+            "BOT_REDEPLOY_DOCKER": str(base / "docker"),
+            "BOT_REDEPLOY_GIT": str(base / "git"),
+            "BOT_REDEPLOY_WAIT": "30",
+            "BOT_REDEPLOY_POLL": "0",
+            "FAKE_LOGS": GOOD_LOGS,
+            "FAKE_CALLS": str(self.calls),
+        }
+        self.env.pop("BOT_REDEPLOY_DETACHED", None)
+
+    def test_a_refused_deploy_says_so_in_the_foreground(self):
+        self.env.update(FAKE_GATE="IDLE-GATE: BUSY — order 1600 is being served",
+                        FAKE_GATE_RC="3")
+        proc = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True,
+                              env=self.env, timeout=120, cwd=str(self.repo))
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("REFUSED", proc.stdout)
+        self.assertIn("paid order is being served", proc.stdout)
+        self.assertNotIn("detached: pid", proc.stdout,
+                         "a refusal must not launch the child")
+        self.assertNotIn("compose", self.calls.read_text(encoding="utf-8"))
+
+    def test_wait_blocks_until_the_verdict_and_exits_with_it(self):
+        proc = subprocess.run(["bash", str(SCRIPT), "--wait", "20"], capture_output=True,
+                              text=True, env=self.env, timeout=180, cwd=str(self.repo))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("to reach a verdict", proc.stdout)
+        self.assertIn("=== logs/redeploy-", proc.stdout)
+        self.assertIn("RESULT: the deployment finished and proved itself", proc.stdout)
+
+    def test_wait_reports_a_refusal_that_happened_inside_the_child(self):
+        """The child can still refuse (a second deploy, a dirty tree)."""
+        self.env["FAKE_DIRTY"] = " M main.py"
+        self.env["FAKE_DIFFERS"] = "main.py"
+        proc = subprocess.run(["bash", str(SCRIPT), "--wait", "20"], capture_output=True,
+                              text=True, env=self.env, timeout=180, cwd=str(self.repo))
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("RESULT: REFUSED", proc.stdout)
+        self.assertIn("really differ", proc.stdout)
+
+    def test_status_proves_what_is_running_not_whether_a_tail_has_it(self):
+        proc = subprocess.run(["bash", str(SCRIPT), "--status"], capture_output=True,
+                              text=True, env=self.env, timeout=60, cwd=str(self.repo))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("started=2026-12-01T16:46:00", proc.stdout)
+        self.assertIn("running commit : 🔖 running commit: 2c4aea9", proc.stdout)
+        self.assertNotIn("recreating", proc.stdout)
