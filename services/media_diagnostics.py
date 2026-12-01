@@ -69,14 +69,22 @@ def _dns_reply_matches(packet: bytes, sender: Tuple, ip: str, port: int,
     return received_id == transaction_id and bool(flags & 0x8000) and questions == 1
 
 
-async def probe_udp_dns(ip: str = DEFAULT_PROBE[0], port: int = DEFAULT_PROBE[1],
-                        timeout: float = PROBE_TIMEOUT_S,
-                        name: bytes = b"example.com") -> Optional[bool]:
-    """One DNS query over UDP. ``True`` = a reply came back, ``None`` = unknown.
+async def probe_udp_dns_detail(ip: str = DEFAULT_PROBE[0], port: int = DEFAULT_PROBE[1],
+                               timeout: float = PROBE_TIMEOUT_S,
+                               name: bytes = b"example.com") -> Tuple[Optional[bool], str]:
+    """One DNS query over UDP: ``(verdict, reason)``.
 
-    A reply proves only that THIS UDP request/response traversed the path at
-    that moment. It does not prove Telegram media works — it separates
-    "UDP is blocked" from "UDP is fine, look at WARP/MTU/Telegram".
+    ``(True, "")``          a reply came back
+    ``(False, "timeout")``  the datagram left and nothing came back
+    ``(None, "send_failed:ENETUNREACH")``
+                            the kernel refused to send it at all
+
+    That last case is the one that lied on prod (2026-12-01, order 1561): all
+    three probes raised ``OSError`` — the WARP interface still existed (its MTU
+    was readable, ``warp_mtu=1280``) but there was no usable route — and the
+    report said ``udp_dns_ok=None ... Diagnostics inconclusive`` for a host
+    whose UDP path was completely dead. "I could not even send a packet" is a
+    measurement, not an absence of one.
     """
     sock = None
     try:
@@ -93,18 +101,46 @@ async def probe_udp_dns(ip: str = DEFAULT_PROBE[0], port: int = DEFAULT_PROBE[1]
                     timeout=max(0.05, deadline - loop.time()),
                 )
             except asyncio.TimeoutError:
-                return False
+                return False, "timeout"
             if _dns_reply_matches(reply, sender, ip, port, transaction_id):
-                return True
-        return False
-    except (OSError, RuntimeError, ValueError):
-        return None
+                return True, ""
+        return False, "timeout"
+    except OSError as exc:
+        return None, f"send_failed:{exc.__class__.__name__}"
+    except (RuntimeError, ValueError) as exc:
+        return None, f"unknown:{exc.__class__.__name__}"
     finally:
         if sock is not None:
             try:
                 sock.close()
             except OSError:
                 pass
+
+
+async def probe_udp_dns(ip: str = DEFAULT_PROBE[0], port: int = DEFAULT_PROBE[1],
+                        timeout: float = PROBE_TIMEOUT_S,
+                        name: bytes = b"example.com") -> Optional[bool]:
+    """One DNS query over UDP. ``True`` = a reply came back, ``None`` = unknown.
+
+    A reply proves only that THIS UDP request/response traversed the path at
+    that moment. It does not prove Telegram media works — it separates
+    "UDP is blocked" from "UDP is fine, look at WARP/MTU/Telegram".
+    """
+    verdict, _reason = await probe_udp_dns_detail(ip, port, timeout=timeout, name=name)
+    return verdict
+
+
+# ``collect`` prefers the detailed probe; a caller (or a test) that replaces
+# ``probe_udp_dns`` must still be the one that runs.
+_PRISTINE_UDP_PROBE = probe_udp_dns
+
+
+async def _udp_probe_for_collect(ip: str, port: int,
+                                 timeout: float) -> Tuple[Optional[bool], str]:
+    if probe_udp_dns is _PRISTINE_UDP_PROBE:
+        return await probe_udp_dns_detail(ip, port, timeout=timeout)
+    verdict = await probe_udp_dns(ip, port, timeout=timeout)
+    return verdict, ("" if verdict is None else ("" if verdict else "timeout"))
 
 
 def read_warp_mtu(paths: Optional[Tuple[str, ...]] = None) -> Optional[int]:
@@ -286,9 +322,10 @@ async def collect(timeout: float = PROBE_TIMEOUT_S,
     """
     report = collect_static(**kwargs)
     per_probe: Dict[str, Optional[bool]] = {}
+    reasons: Dict[str, str] = {}
     try:
         results = await asyncio.gather(
-            *(probe_udp_dns(ip, port, timeout=timeout) for ip, port, _label in PROBES),
+            *(_udp_probe_for_collect(ip, port, timeout) for ip, port, _label in PROBES),
             return_exceptions=True,
         )
     except Exception as exc:  # pragma: no cover - gather is already defensive
@@ -297,15 +334,29 @@ async def collect(timeout: float = PROBE_TIMEOUT_S,
     for (ip, _port, label), result in zip(PROBES, results):
         if isinstance(result, BaseException):
             per_probe[label] = None
-        else:
-            per_probe[label] = result
+            reasons[label] = f"unknown:{result.__class__.__name__}"
+            continue
+        try:
+            verdict, reason = result  # type: ignore[misc]
+        except (TypeError, ValueError):
+            verdict, reason = result, ""  # a bare bool from a replaced probe
+        per_probe[label] = verdict
+        if reason:
+            reasons[label] = str(reason)
     report["udp_dns"] = per_probe
+    if reasons:
+        report["udp_reasons"] = reasons
     answered = sum(1 for value in per_probe.values() if value is True)
     report["udp_replies"] = f"{answered}/{len(PROBES)}"
     if answered:
         report["udp_dns_ok"] = True
     elif any(value is False for value in per_probe.values()):
         report["udp_dns_ok"] = False
+    elif reasons and all(str(r).startswith("send_failed") for r in reasons.values()):
+        # Three independent resolvers, three refusals to send: the host's UDP
+        # path is gone. Not "unknown" — a failure the operator can act on.
+        report["udp_dns_ok"] = False
+        report["udp_error"] = "send_failed"
     else:
         report["udp_dns_ok"] = None
     if proxy:
@@ -322,6 +373,13 @@ def verdict(report: Dict[str, Any]) -> str:
     udp = report.get("udp_dns_ok")
     mtu = report.get("warp_mtu")
     zombies = report.get("zombies")
+    if report.get("udp_error") == "send_failed":
+        return ("the kernel could not even SEND a UDP packet (0/%s probes: no "
+                "route or no permission in this netns) -> UDP egress is dead for "
+                "every account and no join can complete, whatever the accounts "
+                "are. Heal the tunnel: `bash tools/warp_diag.sh --repair` "
+                "(reconnects WARP in place, no bot restart)."
+                % report.get("udp_replies", "3").split("/")[-1])
     if report.get("proxy_ok") is False:
         return (f"the SOCKS5 proxy for voice clients "
                 f"({report.get('proxy_target')}) does not answer a SOCKS5 greeting "

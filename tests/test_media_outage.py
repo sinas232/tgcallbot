@@ -214,3 +214,55 @@ def test_config_knobs_exist_and_are_documented():
     assert cfg.VOICE_MEDIA_OUTAGE_SECONDS == 180
     assert cfg.VOICE_MEDIA_OUTAGE_MAX_SECONDS == 900
     assert cfg.VOICE_MEDIA_OUTAGE_CANARY_SECONDS == 90
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2026-12-01: order 1561 — ONE chat, three accounts, and a probe that measured
+# `udp_replies=0/3`. The chat/account aggregate needs TWO chats, so it never
+# opened: no host-wide pause, no engine reset, no outage file, live=0/39.
+# ─────────────────────────────────────────────────────────────────────────────
+def test_a_measured_dead_udp_path_opens_on_a_single_chat(breaker):
+    opened = breaker.note_host_evidence("udp_replies=0/3 warp_mtu=1280", "media_diag:send_failed")
+    assert opened is True
+    status = breaker.status()
+    assert status["open"] is True
+    assert status["blocked_seconds"] > 0
+    assert "media_diag" in status["evidence"]
+
+
+def test_host_evidence_is_written_for_the_supervisor(breaker, tmp_path):
+    breaker.note_host_evidence("udp_replies=0/3", "media_diag:send_failed")
+    payload = json.loads((tmp_path / "media_outage.json").read_text(encoding="utf-8"))
+    assert payload["open"] is True
+    assert "media_diag" in payload["evidence"]
+    assert "egress_supervisor" in payload["action"]
+
+
+def test_a_second_sample_while_open_does_not_re_escalate(breaker):
+    assert breaker.note_host_evidence("first", "media_diag") is True
+    assert breaker.note_host_evidence("second", "media_diag") is False
+
+
+def test_host_evidence_still_allows_a_canary_join(breaker):
+    breaker.note_host_evidence("udp_replies=0/3", "media_diag:send_failed")
+    blocked, is_canary = breaker.acquire(chat_id=-1002320695800, account_id=122)
+    assert blocked > 0 and is_canary is False   # deferred, budget untouched
+    breaker.clock.tick(90)                      # one canary interval later
+    blocked, is_canary = breaker.acquire(chat_id=-1002320695800, account_id=122)
+    assert blocked == 0.0 and is_canary is True
+
+
+def test_a_real_join_clears_the_evidence(breaker):
+    breaker.note_host_evidence("udp_replies=0/3", "media_diag:send_failed")
+    breaker.note_success()
+    status = breaker.status()
+    assert status["open"] is False
+    assert status["evidence"] == ""
+
+
+def test_host_evidence_escalates_like_corroborated_failures(breaker):
+    breaker.note_host_evidence("one", "media_diag")
+    first = breaker.status()["blocked_seconds"]
+    breaker.clock.tick(first + 1)
+    breaker.note_host_evidence("two", "media_diag")
+    assert breaker.status()["blocked_seconds"] > first

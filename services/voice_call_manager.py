@@ -1349,6 +1349,58 @@ class VoiceCallManager:
         # thing in place: rebuild the native media engines (idle accounts only).
         self._schedule_engine_reset("host-wide media outage")
 
+    def _note_host_media_evidence(self, chat_id: int,
+                                  report: Dict[str, Any]) -> None:
+        """Escalate to a host-wide outage on a MEASUREMENT, not an inference.
+
+        2026-12-01, order 1561: one chat, three accounts, every join
+        ``join_transport_failed ... TimeoutError``, and the media probe measured
+
+            [MediaProbe] chat=-1002320695800 udp_dns_ok=None udp_replies=0/3
+
+        i.e. the kernel could not send a single UDP packet. The chat/account
+        aggregate needs TWO chats, so it never opened: no host-wide pause, no
+        engine reset, no outage file for the supervisor, and the order kept
+        walking accounts into the same wall at ``live=0/39``.
+
+        A failed UDP send is host-level evidence no matter how many chats are
+        involved, so it opens the breaker directly.
+        """
+        if self._media_outage is None:
+            return
+        if report.get("udp_dns_ok") is not False:
+            # Only a measurement may open this: a report that did not conclude
+            # "no UDP egress" (True, or None while still inconclusive) must not
+            # pause every order on the host.
+            return
+        detail = (f"udp_replies={report.get('udp_replies')} "
+                  f"warp_mtu={report.get('warp_mtu')} "
+                  f"proxy={report.get('proxy_ok')}")
+        try:
+            opened = self._media_outage.note_host_evidence(
+                detail, "media_diag:send_failed"
+                if report.get("udp_error") == "send_failed" else "media_diag:no_udp")
+        except Exception as exc:  # telemetry must never break the join path
+            logger.debug("media outage host evidence failed: %r", exc)
+            return
+        if not opened:
+            return
+        status = self._media_outage.status()
+        logger.error(
+            "[MediaOutage] HOST EVIDENCE: the media probe measured %s for chat=%s "
+            "— UDP egress is dead for every account, so no join can complete. "
+            "Pausing ALL voice joins for %ss (open #%s, canary every %ss). Cure: "
+            "`bash tools/warp_diag.sh --repair`.",
+            detail, chat_id, status.get("blocked_seconds"),
+            status.get("opens"),
+            getattr(Config, "VOICE_MEDIA_OUTAGE_CANARY_SECONDS", 90),
+        )
+        self._vc_event_log(None, None, "host_media_outage_evidence", {
+            "chat_id": int(chat_id), **status, **report,
+        })
+        # The "restart fixes it" cure, in place: rebuild the native engines.
+        self._schedule_engine_reset("host evidence: media probe measured no UDP")
+
     def _schedule_media_probe(self, chat_id: int) -> None:
         """Run the read-only media diagnostics once per 5 minutes (best effort)."""
         try:
@@ -1370,11 +1422,15 @@ class VoiceCallManager:
                 report = await diag.collect(
                     proxy=(str(_px.get("hostname")), int(_px.get("port")))
                     if _px else None)
-                logger.error("[MediaProbe] chat=%s %s", chat_id,
-                             diag.format_report(report))
+                vexed = report.get("udp_dns_ok") is False
+                log = logger.error if vexed else logger.warning
+                log("[MediaProbe] chat=%s %s | %s", chat_id,
+                    diag.format_report(report), diag.verdict(report))
                 self._vc_event_log(None, None, "media_probe", {
                     "chat_id": int(chat_id), **report,
                 })
+                if vexed:
+                    self._note_host_media_evidence(chat_id, report)
             except Exception as exc:  # telemetry must never break the join path
                 logger.debug("media probe failed: %r", exc)
 

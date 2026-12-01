@@ -208,7 +208,8 @@ class FillLoopEgressGateTests(unittest.TestCase):
         join_brain.join_brain.forget_order(ORDER)
         egress_guard._reset_for_tests()
 
-    def _run_fill(self, *, dead_values=None, abort=600.0, patches=()):
+    def _run_fill(self, *, dead_values=None, abort=600.0, patches=(), media=None,
+                  wave=1, windows=None):
         """Run the real fill loop; ``dead_values`` fakes the guard's dead clock.
 
         ``dead_values`` is consumed one value per gate call (the last repeats),
@@ -240,6 +241,13 @@ class FillLoopEgressGateTests(unittest.TestCase):
             g.dead_for = dead
             g.retry_seconds.return_value = 0.02
             g.abort_seconds.return_value = abort
+            g.media_state.return_value = media if media is not None else (0.0, False, 0.0)
+            real_candidates = self.ex._voice_candidates
+            if windows is not None:
+                def _record(order_id, window, *a, **kw):
+                    windows.append(window)
+                    return real_candidates(order_id, window, *a, **kw)
+                self.ex._voice_candidates = _record
             for p in patches:
                 p.start()
             try:
@@ -277,6 +285,25 @@ class FillLoopEgressGateTests(unittest.TestCase):
                          "EGRESS_DEAD")
         self.assertTrue(any("ending the build" in line for line in logs.output), logs.output)
         self.assertEqual(self.started, [])
+
+    def test_a_canary_is_one_attempt_not_a_wave(self):
+        """Order 1561: with the host media path dead, a canary must be ONE join.
+
+        The gate let the canary through and the engine started a whole wave:
+        every account but the first was deferred instantly ("join deferred,
+        breaker has 112s left") after its Pyrogram client had been opened.
+        """
+        windows = []
+        with mock.patch.object(join_brain.join_brain, "get_window", return_value=3):
+            self._run_fill(media=(100.0, True, 100.0), windows=windows)
+        self.assertTrue(windows, "the fill loop must ask for candidates")
+        self.assertEqual(windows[0], 1, f"a canary must be one account, got {windows}")
+
+    def test_a_wide_wave_stays_wide_when_the_media_path_is_healthy(self):
+        windows = []
+        with mock.patch.object(join_brain.join_brain, "get_window", return_value=2):
+            self._run_fill(windows=windows)
+        self.assertEqual(windows[0], 2, windows)
 
     def test_a_healthy_path_joins_normally(self):
         joined, _dead = self._run_fill(dead_values=None)

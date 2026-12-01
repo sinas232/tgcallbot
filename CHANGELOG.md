@@ -9,6 +9,48 @@
 
 ---
 
+## `udp_replies=0/3` را «inconclusive» صدا می‌زدیم (۱۴۰۵/۰۹/۱۰ — سفارش ۱۵۶۱)
+
+<div dir="rtl">
+
+لاگ واقعی، یک چت و سه اکانت و `live=0/39`:
+
+```
+[MediaTransport] chat=-1002320695800: join media transport failed on 3 DISTINCT accounts …
+[MediaProbe] … udp_dns_ok=None udp_replies=0/3 warp_mtu=1280 zombies=1 … | Diagnostics inconclusive
+Order 1561: wave 4 done (ok=0 fail=1 in 4s) | live=0/39 … ⏸pause
+```
+
+سه باگ در سه خط:
+
+۱. **`None` یعنی «هیچ‌کدام از سه probe حتی نفرستاد».** هر سه
+`OSError` دادند (هسته اجازهٔ send نداد — اینترفیس WARP هست،
+`warp_mtu=1280` خوانده می‌شود، ولی مسیر نیست). این یک **اندازه‌گیری** است،
+نه «نامعلوم». حالا: `udp_dns_ok=False` + `udp_error=send_failed` و حکم:
+«kernel could not even SEND a UDP packet → `bash tools/warp_diag.sh --repair`».
+
+۲. **بریکر سراسری به دو چت نیاز داشت.** یک سفارش = یک چت، پس هرگز باز
+نشد: نه مکثِ سراسری، نه `data/media_outage.json` برای supervisor، و نه
+`reset_media_engines()` — همان درمانی که دور قبل خودکار کرده بودیم.
+حالا یک اندازه‌گیریِ هاست (`udp_dns_ok=False`) **به‌تنهایی** بریکر را باز
+می‌کند: `MediaOutageBreaker.note_host_evidence()`.
+
+۳. **canary به‌جای یک تلاش، یک موج کامل بود.** `gate_open()` می‌گذاشت یک
+canary رد شود، ولی موتور موج `window` اکانت را استارت می‌کرد و همه جز
+اولی فوراً «deferred» می‌شدند (کلاینت Pyrogram باز شده بود). حالا در حالت
+outage پنجره به **۱** کاهش می‌یابد.
+
+۴. `warp_diag.sh` وقتی `send_failed` می‌بیند صریح می‌گوید مشکل routing است
+نه MTU (تا کسی دنبال درمان اشتباه نرود).
+
+قاعده‌ای که از این به بعد نگه می‌داریم: **`None` فقط وقتی مجاز است که
+واقعاً ندانیم. «نفرستاد» و «نرسید» دو واقعیتِ متفاوت‌اند و هر دو قابل
+اندازه‌گیری.**
+
+</div>
+
+---
+
 ## probe جملهٔ «خراب است» را درست قبل از «Joined» چاپ می‌کرد (۱۴۰۵/۰۹/۱۰)
 
 <div dir="rtl">

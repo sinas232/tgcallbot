@@ -1135,6 +1135,22 @@ class OrderExecutor:
 	            logger.info("Order %s: egress is back — resuming join waves", order_id)
 
 	        window = 1 if sequential else join_brain.get_window(order_id)
+	        # ── ONE CANARY, NOT A WAVE (2026-12-01, order 1561) ───────────
+	        # While the host's media path is down, gate_open() lets the canary
+	        # through — but the wave engine then started `window` accounts; all
+	        # but the first were deferred instantly with "join deferred, breaker
+	        # has Ns left" after their Pyrogram client had already been opened.
+	        # A recovery test needs exactly one attempt, and the log needs to say
+	        # why the wave shrank.
+	        try:
+	            _m_blocked, _m_canary, _m_down = egress_guard.media_state()
+	        except Exception:      # a broken gate must never stop a build
+	            _m_blocked, _m_canary, _m_down = 0.0, False, 0.0
+	        if _m_blocked > 0 and _m_canary and window != 1:
+	            logger.info(
+	                "Order %s: host media outage — sending ONE canary attempt "
+	                "instead of a wave (window %s -> 1)", order_id, window)
+	            window = 1
 	        need = max(0, target_count - live)
 	        window = max(1, min(int(window), int(need)))
 	        now = time.time()

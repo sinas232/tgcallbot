@@ -80,6 +80,7 @@ class MediaOutageBreaker:
         self._next_canary: float = 0.0
         self._down_since: float = 0.0   # first moment the media path went dead
         self._last_persist: float = 0.0
+        self._evidence: str = ""        # "chats" or "media_diag:send_failed"
 
     # ── observation ─────────────────────────────────────────────────────
     def note_failure(self, chat_id: int, account_id: Optional[int],
@@ -110,27 +111,65 @@ class MediaOutageBreaker:
             if len(self._chats) < min_chats or len(self._accounts) < min_accounts:
                 return False
 
-            base = max(30.0, float(_cfg("VOICE_MEDIA_OUTAGE_SECONDS", 180)))
-            cap = max(base, float(_cfg("VOICE_MEDIA_OUTAGE_MAX_SECONDS", 900)))
-            reset_after = max(120.0, float(_cfg("VOICE_MEDIA_OUTAGE_RESET_SECONDS", 1800)))
-
-            if not self._down_since:
-                self._down_since = now
-            self._opens = self._opens + 1 if (self._since and
-                                              now - self._since <= reset_after) else 1
-            cooldown = min(cap, base * (2 ** max(0, self._opens - 1)))
-            self._since = now
-            self._until = now + cooldown
-            canary = max(30.0, float(_cfg("VOICE_MEDIA_OUTAGE_CANARY_SECONDS", 90)))
-            self._next_canary = now + min(canary, cooldown / 2 or canary)
-            # A new open must be re-corroborated from scratch: keeping the old
-            # names would let one stale failure reopen it alone.
-            self._chats = {}
-            self._accounts = {}
-            self._persist(now)
+            self._evidence = "chats"
+            self._open(now)
             return True
         except Exception as exc:  # never raise into the join path
             logger.debug("media outage note_failure failed: %r", exc)
+            return False
+
+    def _open(self, now: float) -> None:
+        """Open (or re-open) the outage and escalate its length.
+
+        Shared by both entry points: corroborated chat/account failures and
+        measured host evidence. Keeping one implementation means the canary
+        and the escalation cannot drift apart.
+        """
+        base = max(30.0, float(_cfg("VOICE_MEDIA_OUTAGE_SECONDS", 180)))
+        cap = max(base, float(_cfg("VOICE_MEDIA_OUTAGE_MAX_SECONDS", 900)))
+        reset_after = max(120.0, float(_cfg("VOICE_MEDIA_OUTAGE_RESET_SECONDS", 1800)))
+
+        if not self._down_since:
+            self._down_since = now
+        self._opens = self._opens + 1 if (self._since and
+                                          now - self._since <= reset_after) else 1
+        cooldown = min(cap, base * (2 ** max(0, self._opens - 1)))
+        self._since = now
+        self._until = now + cooldown
+        canary = max(30.0, float(_cfg("VOICE_MEDIA_OUTAGE_CANARY_SECONDS", 90)))
+        self._next_canary = now + min(canary, cooldown / 2 or canary)
+        # A new open must be re-corroborated from scratch: keeping the old
+        # names would let one stale failure reopen it alone.
+        self._chats = {}
+        self._accounts = {}
+        self._persist(now)
+
+    def note_host_evidence(self, detail: str = "",
+                           source: str = "media_diag") -> bool:
+        """Open the outage on MEASURED host evidence, without waiting for chats.
+
+        The chat/account counts answer "is this chat's relay broken on several
+        accounts?". They cannot answer a simpler question: *did the host's UDP
+        path send a single packet?* On 2026-12-01 (order 1561) one chat failed
+        on three accounts while the media probe measured
+        ``udp_replies=0/3`` — the kernel refused every send — and because only
+        ONE chat was involved the aggregate never opened: no host-wide pause,
+        no engine reset, no ``data/media_outage.json`` for the supervisor, and
+        the order walked 39 accounts into the same wall at ``live=0/39``.
+
+        Only call this with a direct measurement, never with an inference.
+        Returns True when a NEW outage opened.
+        """
+        try:
+            now = float(self._now())
+            if now < self._until:
+                return False        # already open; a second sample changes nothing
+            self._last_error = (detail or source)[:200]
+            self._evidence = f"{source}:{detail}"[:80] if detail else source
+            self._open(now)
+            return True
+        except Exception as exc:  # never raise into the join path
+            logger.debug("media outage note_host_evidence failed: %r", exc)
             return False
 
     def note_success(self) -> None:
@@ -146,6 +185,7 @@ class MediaOutageBreaker:
             # outage reopens a minute later) escalates instead of restarting at
             # the base cooldown. They reset themselves after RESET_SECONDS.
             self._last_error = ""
+            self._evidence = ""
         except Exception as exc:
             logger.debug("media outage note_success failed: %r", exc)
 
@@ -223,6 +263,7 @@ class MediaOutageBreaker:
             "chats": sorted(self._chats.keys()),
             "accounts": sorted(self._accounts.keys()),
             "last_error": self._last_error,
+            "evidence": self._evidence,
         }
 
     # ── persistence (read by tools/egress_supervisor.sh) ────────────────
@@ -240,6 +281,7 @@ class MediaOutageBreaker:
                 "until": round(self._until, 3),
                 "opens": self._opens,
                 "last_error": self._last_error,
+                "evidence": self._evidence,
                 "updated": round(now, 3),
                 "action": "tools/egress_supervisor.sh --force  (reconnect the "
                           "tunnel: the media relay is unreachable while TCP is fine)",

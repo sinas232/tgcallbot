@@ -122,6 +122,11 @@ MEDIA_RC=$?
 UDP_OK="$(printf '%s\n' "$MEDIA_OUT" | sed -n 's/^ *udp_dns_ok *= *//p' | head -n 1)"
 MEDIA_MTU="$(printf '%s\n' "$MEDIA_OUT" | sed -n 's/^ *warp_mtu *= *//p' | head -n 1)"
 ZOMBIES="$(printf '%s\n' "$MEDIA_OUT" | sed -n 's/^ *zombies *= *//p' | head -n 1)"
+# 2026-12-01 (order 1561): all three UDP probes raised OSError — the kernel
+# refused to send at all (no route in the netns) while the WARP iface still
+# existed and its MTU was readable. That is NOT a packet-size problem, and the
+# MTU-first ladder would not fix it: say so instead of implying MTU.
+UDP_SEND_FAILED="$(printf '%s\n' "$MEDIA_OUT" | grep -c 'send_failed' || true)"
 say "  3c. media path (udp/mtu) : udp_dns_ok=${UDP_OK:-?} warp_mtu=${MEDIA_MTU:-?} zombies=${ZOMBIES:-?} (exit $MEDIA_RC)"
 MEDIA_BROKEN=0
 [ "$MEDIA_RC" = "1" ] && MEDIA_BROKEN=1
@@ -178,6 +183,11 @@ case "$verdict" in
     say "  time out with 'join_transport_failed ... TimeoutError' while the"
     say "  accounts are perfectly healthy."
     say "  measured: udp_dns_ok=${UDP_OK:-?} warp_mtu=${MEDIA_MTU:-?} zombies=${ZOMBIES:-?}"
+    if [ "${UDP_SEND_FAILED:-0}" != "0" ]; then
+      say "  NOTE: the kernel refused to SEND the UDP packet (no route in the"
+      say "  netns, ENETUNREACH/EACCES) — that is the tunnel's routing, not the"
+      say "  packet size; the repair reconnects WARP first."
+    fi
     say "  cure: bash $0 --repair   (sets the tunnel MTU to ${SAFE_MTU} and retries)" ;;
   *)
     say "VERDICT: UNKNOWN — could not measure. Read the three lines above." ;;

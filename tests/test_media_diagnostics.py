@@ -174,3 +174,77 @@ class CollectTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KernelRefusedTheSendTests(unittest.TestCase):
+    """2026-12-01: `udp_dns_ok=None ... inconclusive` for a dead UDP path.
+
+    Order 1561 logged three accounts failing with a bare TimeoutError while the
+    probe printed `udp_dns_ok=None udp_replies=0/3`. None meant "every probe
+    raised", which in that incident was `OSError` from `sock_sendto`: the WARP
+    interface existed (its MTU was readable) and there was no usable route.
+    "The kernel refused to send" is a measurement; it must be named.
+    """
+
+    def test_a_refused_send_is_reported_as_a_reason(self):
+        # diag.socket IS the socket module, so the patch must not be active
+        # while asyncio builds its own self-pipe: create the loop first.
+        real = diag.socket.socket
+
+        def _refuse(*a, **kw):
+            raise OSError(101, "Network is unreachable")
+
+        loop = asyncio.new_event_loop()
+        try:
+            diag.socket.socket = _refuse
+            verdict, reason = loop.run_until_complete(
+                diag.probe_udp_dns_detail("1.1.1.1", 53))
+        finally:
+            diag.socket.socket = real
+            loop.close()
+        self.assertIsNone(verdict)
+        self.assertTrue(reason.startswith("send_failed"), reason)
+
+    def test_a_silent_probe_is_a_timeout_not_a_send_failure(self):
+        import socket as _socket
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        try:
+            verdict, reason = asyncio.run(
+                diag.probe_udp_dns_detail("127.0.0.1", sock.getsockname()[1], timeout=0.2))
+        finally:
+            sock.close()
+        self.assertIs(verdict, False)
+        self.assertEqual(reason, "timeout")
+
+    def test_collect_turns_three_refusals_into_a_failure_not_an_unknown(self):
+        from unittest import mock
+        refused = mock.AsyncMock(return_value=(None, "send_failed:OSError"))
+        with mock.patch.object(diag, "probe_udp_dns_detail", refused):
+            report = asyncio.run(diag.collect(timeout=0.1))
+        self.assertIs(report["udp_dns_ok"], False)
+        self.assertEqual(report["udp_error"], "send_failed")
+        self.assertEqual(report["udp_replies"], "0/3")
+
+    def test_collect_keeps_timeouts_as_blocked_udp(self):
+        from unittest import mock
+        silent = mock.AsyncMock(return_value=(False, "timeout"))
+        with mock.patch.object(diag, "probe_udp_dns_detail", silent):
+            report = asyncio.run(diag.collect(timeout=0.1))
+        self.assertIs(report["udp_dns_ok"], False)
+        self.assertNotIn("udp_error", report)
+
+    def test_mixed_unknowns_stay_unknown(self):
+        from unittest import mock
+        weird = mock.AsyncMock(return_value=(None, "unknown:RuntimeError"))
+        with mock.patch.object(diag, "probe_udp_dns_detail", weird):
+            report = asyncio.run(diag.collect(timeout=0.1))
+        self.assertIsNone(report["udp_dns_ok"])
+
+    def test_the_verdict_of_a_refused_send_names_the_cure(self):
+        text = diag.verdict({"udp_dns_ok": False, "udp_error": "send_failed",
+                             "udp_replies": "0/3", "warp_mtu": 1280, "zombies": 1,
+                             "proxy_ok": True})
+        self.assertIn("could not even SEND", text)
+        self.assertIn("warp_diag.sh --repair", text)
+        self.assertNotIn("inconclusive", text.lower())
