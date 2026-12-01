@@ -2,7 +2,7 @@
 
 # 🚨 حادثهٔ ۱۴۰۵/۰۸/۰۴ — اکانت‌ها «وارد ویسکال نمیشن» (live=0/N)
 
-**لاگ مبنا:** `docker logs -f --tail 50 telegram_bot_container`، دوشنبه ۴ آبان ۱۴۰۵،
+**لاگ مبنا:** `docker logs --tail 50 telegram_bot_container`، دوشنبه ۴ آبان ۱۴۰۵،
 ساعت ۱۸:۲۰ (UTC) | سفارشهای ۱۱۴۵، ۱۱۵۱، ۱۱۵۲ | نسخهٔ در حال اجرا: **v2.3.23**
 (درخت `arena/b3b7d55e-tgcallbot` — همان درختی که این پچ روی آن ساخته شده است).
 
@@ -139,7 +139,7 @@ docker exec telegram_bot_container python -m unittest \
 ## ۴) بعد از استقرار چه ببینید
 
 ```bash
-docker logs -f --tail 200 telegram_bot_container | grep --line-buffered -E \
+docker logs --tail 200 telegram_bot_container | grep -E \
   "VoiceJoin|VoiceJoinDiag|SessionClose|VoiceQuarantine|wave .* done|cooldown active"
 ```
 

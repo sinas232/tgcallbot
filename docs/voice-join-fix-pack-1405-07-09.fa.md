@@ -71,7 +71,7 @@
 ## ۵) بعد از استقرار چه چیزی را در لاگ ببینید
 
 ```bash
-docker logs -f --tail 100 telegram_bot_container | grep --line-buffered -E \
+docker logs --tail 100 telegram_bot_container | grep -E \
   "Telegram-side failure|BELOW TARGET|engine start|presence_recheck|build_shortfall|wave failed on Telegram-side"
 ```
 

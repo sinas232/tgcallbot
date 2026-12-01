@@ -116,6 +116,39 @@ docker logs --tail 200 telegram_bot_container 2>&1 | grep -E "MediaTransport|Voi
 
 ---
 
+## ۴٫۷. «دستورت ترمینال را بست» — و جانشینِ امنِ آن
+
+`docker logs -f` **هیچ‌وقت برنمی‌گردد**: تا وقتی کانتینر زنده است، شل را
+نگه می‌دارد؛ و به‌محضِ افتادنِ سشنِ SSH (خوابِ لپ‌تاپ، تغییر شبکه، تایم‌اوتِ
+سرور) ترمینال با آن می‌رود. این دستور **به ربات کاری ندارد** — `docker logs`
+فقط می‌خواند و هیچ کانتینری را stop/restart نمی‌کند.
+
+جانشینِ امن (خودش تمام می‌شود، فیلترشده، بدون `-f`):
+
+```bash
+bash tools/watch_voice.sh
+```
+
+```bash
+bash tools/watch_voice.sh --seconds 300 --since 900
+```
+
+```bash
+bash tools/watch_voice.sh --chat -1002320695800
+```
+
+- خروجی: یک نگاه به گذشته، بعد پنجرهٔ زنده، بعد **حکم** + دستور بعدی.
+- هرگز `-f` نمی‌زند؛ پس ترمینال آزاد می‌ماند و قطعِ SSH آن را نمی‌بندد.
+- اگر می‌خواهی فقط یک لحظه را ببینی (بدون انتظار): `--seconds 0`.
+
+اثباتِ اینکه ربات در این مدت سالم بوده (بدون `-f`):
+
+```bash
+docker inspect -f 'status={{.State.Status}} started={{.State.StartedAt}} restarts={{.RestartCount}}' telegram_bot_container
+```
+
+---
+
 ## ۵. عیب‌یابی بر اساس علامت (کپیِ خام، بدون تغییر)
 
 ### الف) `[VoiceNet] no egress path` / هیچ DC جواب نمی‌دهد

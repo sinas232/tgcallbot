@@ -397,8 +397,7 @@ DONE. Verify in this order:
    expect: '[VoiceProxy] preflight OK ... SOCKS5 greeting accepted',
            'engine ready: PyTgCalls=True client=True'
 
-3) a small order, then:
-    docker compose -f $BASE_FILE -f $OVERLAY logs -f --tail 30 bot \\
-        | grep -E 'VoiceClient|live=|joined_media_confirmed|Client Init Error'
+3) a small order, then (bounded read — never `-f`, it would hold your shell):
+    bash tools/watch_voice.sh --seconds 120 --all
    expect: '[VoiceClient] acc=N opening via 127.0.0.1:1080' and live rising.
 EOT
