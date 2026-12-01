@@ -163,3 +163,42 @@ class VoiceHealthTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TheBotOwnVoiceDecisionsTests(unittest.TestCase):
+    """2026-12-01: every host probe was green while every order join timed out.
+
+    The only line that named the truth was the bot's own `[MediaTransport] ...
+    measures FINE ... rebuilt in place`. A health check that does not print it
+    sends the operator back to reading raw logs.
+    """
+
+    def test_the_bots_media_decisions_are_shown(self):
+        tmp = Path(tempfile.mkdtemp(prefix="voice-health-decisions-"))
+        try:
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            docker = bin_dir / "docker"
+            docker.write_text(textwrap.dedent("""\
+                #!/usr/bin/env bash
+                case "$1" in
+                  inspect) case "$3" in *Status*) echo running ;; *Health*) echo n/a ;; esac ;;
+                  logs) echo "2026-12-01 19:36:59 - services.voice_call_manager - WARNING - [MediaTransport] chat=-1002320695800: the host's media path measures FINE (udp 3/3) — rebuilding"; \
+                        echo "2026-12-01 19:37:01 - services.voice_call_manager - INFO - [VoiceEngineReset] closed=2 skipped_live=0" ;;
+                  exec) exit 0 ;;
+                esac
+                """), encoding="utf-8")
+            os.chmod(docker, 0o755)
+            script = tmp / "voice_health.sh"
+            shutil.copy(SCRIPT, script)
+            env = dict(os.environ)
+            env["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
+            env["VOICE_HEALTH_SKIP_TIMER"] = "1"
+            env["VOICE_HEALTH_REPO"] = str(ROOT)
+            proc = subprocess.run(["bash", str(script)], capture_output=True,
+                                  text=True, env=env, timeout=120)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertIn("recent voice decisions", proc.stdout)
+        self.assertIn("[MediaTransport]", proc.stdout)
+        self.assertIn("rebuilt its native engines in place", proc.stdout)

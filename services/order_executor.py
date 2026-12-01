@@ -1646,11 +1646,11 @@ class OrderExecutor:
 	                    "an account problem: JoinGroupCall/WebRTC never completed "
 	                    "for ANY account. Ending the build instead of spinning "
 	                    "for hours; the order fails and the unused prepayment is "
-	                    "refunded. Diagnose: docker compose exec -T bot python "
-	                    "tools/check_udp.py ; WARP tunnel/MTU ; zombie count ; "
-	                    "whether the voice chat is still active on Telegram ; "
-	                    "and whether the INVITE LINK is still valid (an expired "
-	                    "link produces zero joins with no transport fault).",
+	                    "refunded. Diagnose in this order: (1) the chat itself — "
+	                    "bash tools/media_ab.sh --chat <the chat=-100… id from the "
+	                    "MediaTransport lines above>; (2) the host path — bash "
+	                    "tools/voice_health.sh; (3) the INVITE LINK, because an "
+	                    "expired link produces zero joins with no transport fault.",
 	                    order_id, zero_join_waves, target_count,
 	                )
 	                if order_id in self.active_orders:

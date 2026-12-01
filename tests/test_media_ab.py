@@ -105,3 +105,49 @@ class MediaABTests(unittest.TestCase):
             for line in body.splitlines():
                 if "--" in line and "<" in line and ">" in line:
                     self.fail(f"{name} shows a placeholder in an example: {line!r}")
+
+
+class TheVerdictMustSpeakAboutTheOrderChatTests(unittest.TestCase):
+    """2026-12-01, order 1561: this script joined twice, the order joined never.
+
+    Both runs pick their own chat, so "both joined" cannot mean "the order's
+    chat is joinable". The honest next step is the SAME experiment on the chat
+    the order is failing on — with the id taken from the log, not a placeholder.
+    """
+
+    FAKE_DOCKER_WITH_LOG = textwrap.dedent("""\
+        #!/usr/bin/env bash
+        case "$1" in
+          logs)
+            echo "2026-12-01 19:36:59 - services.voice_call_manager - WARNING - [VoiceJoinDiag] acc=156 order=1561 chat=-1002320695800 event=join_transport_failed"
+            echo "2026-12-01 19:36:59 - services.order_executor - INFO - Order 1561: wave 8 done | live=0/39"
+            exit 0 ;;
+          exec)
+            case "$*" in
+              *--direct*) echo "RESULT: MANAGER JOIN OK"; exit 0 ;;
+              *) echo "RESULT: MANAGER JOIN OK"; exit 0 ;;
+            esac ;;
+        esac
+        exit 0
+        """)
+
+    def test_the_green_verdict_names_the_chat_the_order_is_failing_on(self):
+        tmp = Path(tempfile.mkdtemp(prefix="media-ab-chat-"))
+        try:
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            docker = bin_dir / "docker"
+            docker.write_text(self.FAKE_DOCKER_WITH_LOG, encoding="utf-8")
+            os.chmod(docker, 0o755)
+            script = tmp / "media_ab.sh"
+            shutil.copy(SCRIPT, script)
+            env = dict(os.environ)
+            env["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
+            proc = subprocess.run(["bash", str(script)], capture_output=True,
+                                  text=True, env=env, timeout=120)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("bash tools/media_ab.sh --chat -1002320695800", proc.stdout)
+        self.assertIn("RUNNING PROCESS", proc.stdout)
+        self.assertIn("VoiceEngineReset", proc.stdout)

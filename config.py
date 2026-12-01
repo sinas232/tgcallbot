@@ -531,6 +531,13 @@ class Config:
     VOICE_MEDIA_BREAKER_SECONDS = int(os.getenv('VOICE_MEDIA_BREAKER_SECONDS', '240'))
     VOICE_MEDIA_BREAKER_MAX_SECONDS = int(os.getenv('VOICE_MEDIA_BREAKER_MAX_SECONDS', '900'))
     VOICE_MEDIA_BREAKER_RESET_SECONDS = int(os.getenv('VOICE_MEDIA_BREAKER_RESET_SECONDS', '1800'))
+    # 2026-12-01: the host measured fine (udp 3/3, mtu ok, proxy ok) while every
+    # join in one chat timed out — and a FRESH process joined the same account
+    # instantly. The path was fine; the running process could not use it. When
+    # that combination is seen the native engines are rebuilt in place (no
+    # restart) and the chat is retried after this many seconds instead of the
+    # full breaker pause.
+    VOICE_MEDIA_ROT_RETRY_SECONDS = int(os.getenv('VOICE_MEDIA_ROT_RETRY_SECONDS', '45'))
     # Host-wide media outage (services/media_outage.py). The per-chat breaker
     # above answers "this chat's media server is unreachable"; it cannot say
     # "this host's WebRTC/UDP path to Telegram is dead" even when TWO chats and

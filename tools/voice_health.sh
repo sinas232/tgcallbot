@@ -128,6 +128,23 @@ print(f"open={bool(d.get(\"open\"))} age={age}s down_for={d.get(\"down_for_secon
 else
   say "    no outage file — the bot has not declared one"
 fi
+# The bot's OWN recent decisions about the media path. 2026-12-01: every host
+# probe was green while every order join timed out in-process; the only place
+# that said so was these lines.
+VOICE_LINES="$("$DOCKER" logs --tail 400 "$BOT_C" 2>&1 \
+  | grep -E "MediaTransport|VoiceEngineReset|host HOST EVIDENCE|MediaOutage\]" \
+  | tail -n 3 || true)"
+if [ -n "$VOICE_LINES" ]; then
+  say "    recent voice decisions:"
+  printf '%s\n' "$VOICE_LINES" | while IFS= read -r l; do say "      ${l#* - }"; done
+  case "$VOICE_LINES" in
+    *"That is the chat"*)
+      problem "the bot says this CHAT cannot be joined (host measured fine)" \
+        "docker logs --tail 200 $BOT_C 2>&1 | grep -E 'MediaTransport|JoinBrain'" ;;
+    *"measures FINE"*|*VoiceEngineReset*)
+      say "    the bot rebuilt its native engines in place (no restart needed)" ;;
+  esac
+fi
 
 # ── 6. the watchdog ────────────────────────────────────────────────────────
 pct "6. egress watchdog"

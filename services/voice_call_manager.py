@@ -979,6 +979,13 @@ class VoiceCallManager:
         self._last_memory_log = 0.0
         self._last_zombie_warn = 0.0
         self._last_media_probe = 0.0
+        # Last full media report: (timestamp, report). Needed to answer the one
+        # question the host probes cannot: "is the path fine yet this PROCESS
+        # cannot use it?" (2026-12-01, order 1561).
+        self._last_media_report: Optional[Tuple[float, Dict[str, Any]]] = None
+        # When the per-chat media breaker last opened; used to decide whether a
+        # green host measurement is evidence of process rot.
+        self._last_chat_breaker_open_at: float = 0.0
         self._reaped_total = 0
         self._listener_bindings: Set[Tuple[int, int]] = set()
         self._listener_trials: Dict[int, Tuple[int, float]] = {}
@@ -1287,9 +1294,22 @@ class VoiceCallManager:
         return stats
 
     def _schedule_engine_reset(self, reason: str) -> None:
-        """Run reset_media_engines() once, in the background, from a join path."""
+        """Run reset_media_engines() once, in the background, from a join path.
+
+        Rate-limited to one arming per ``VOICE_MEDIA_ROT_RETRY_SECONDS * 6``
+        (5 minutes by default): a probe that keeps reporting the same fact must
+        not rebuild the engines in a loop.
+        """
         if getattr(self, "_engine_reset_inflight", False):
             return
+        try:
+            now = time.time()
+            gap = max(60.0, 6.0 * float(
+                getattr(Config, "VOICE_MEDIA_ROT_RETRY_SECONDS", 45)))
+            if now - float(getattr(self, "_engine_reset_armed_at", 0.0) or 0.0) < gap:
+                return
+        except Exception:
+            now = time.time()
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -1302,6 +1322,7 @@ class VoiceCallManager:
                 logger.debug("[VoiceEngineReset] failed: %r", exc)
 
         try:
+            self._engine_reset_armed_at = now
             task = loop.create_task(_run())
 
             def _consume(_t: asyncio.Task) -> None:
@@ -1401,6 +1422,85 @@ class VoiceCallManager:
         # The "restart fixes it" cure, in place: rebuild the native engines.
         self._schedule_engine_reset("host evidence: media probe measured no UDP")
 
+    def _host_media_path_ok(self, max_age: float = 1800.0) -> Optional[bool]:
+        """Did the last full measurement say the HOST's media path is fine?
+
+        ``None`` when we have no fresh report — an absence of evidence must
+        never be read as either answer.
+        """
+        try:
+            cached = self._last_media_report
+            if not cached:
+                return None
+            ts, report = cached
+            if time.time() - float(ts) > max_age:
+                return None
+            if report.get("proxy_ok") is False:
+                return False
+            return report.get("udp_dns_ok")
+        except Exception:
+            return None
+
+    def _discriminate_media_failure(self, chat_id: int, opens: int) -> float:
+        """Host fine + joins still timing out: rebuild in place, then name it.
+
+        2026-12-01, order 1561: eight waves, every account, ``live=0/39``, with
+
+            [MediaProbe] udp_dns_ok=True udp_replies=3/3 warp_mtu=1280 zombies=0
+            tools/media_ab.sh → both runs joined (9.1s proxied, 1.2s direct)
+
+        i.e. a FRESH process joined the same account that the running process
+        kept failing. The path was fine; the process could not use it. That is
+        the "restart it and it works" condition, and nothing armed the in-place
+        rebuild because every host probe was green.
+
+        So: on the first corroborated chat failure with a measured-good host,
+        rebuild the engines (idle accounts only — a live call is never touched)
+        and shorten the pause so the next wave retries on the rebuilt engines.
+        On the SECOND corroboration the host has been exonerated twice: the
+        line then says plainly that this chat is the problem, not the host.
+
+        Returns the pause to use for this chat.
+        """
+        host_ok = self._host_media_path_ok()
+        if host_ok is None:
+            return 0.0                      # no measurement yet; probe is queued
+        if host_ok is False:
+            return 0.0                      # the host is the problem (host breaker)
+        self._last_chat_breaker_open_at = time.time()
+        if opens >= 2:
+            logger.error(
+                "[MediaTransport] chat=%s: the media path measures FINE on this "
+                "host (udp answers, mtu ok, proxy ok) and the engines were "
+                "already rebuilt, yet %s more distinct accounts timed out in "
+                "THIS chat. That is the chat, not the host and not the "
+                "accounts: check that the voice chat is still active right "
+                "now, that the invite link still opens it, and that the call "
+                "was not replaced/restarted (the call id changes). Rebuild "
+                "proven by: bash tools/media_ab.sh --chat %s",
+                chat_id, int(getattr(Config, "VOICE_MEDIA_BREAKER_MIN_ACCOUNTS", 3)),
+                chat_id,
+            )
+            self._vc_event_log(None, None, "media_breaker_chat_unjoinable", {
+                "chat_id": int(chat_id), "open_count": int(opens),
+            })
+            return 0.0
+        logger.warning(
+            "[MediaTransport] chat=%s: the host's media path measures FINE "
+            "(udp answers, mtu ok, proxy ok) — so this is not the network and "
+            "not the accounts. A fresh process joins where this one times out, "
+            "so the native engines are being rebuilt in place (no restart) and "
+            "the chat will be retried in %ss on the new engines.",
+            chat_id, int(getattr(Config, "VOICE_MEDIA_ROT_RETRY_SECONDS", 45)),
+        )
+        self._schedule_engine_reset(
+            f"host media path measures fine, chat {chat_id} still times out "
+            "(in-process native state)")
+        try:
+            return max(15.0, float(getattr(Config, "VOICE_MEDIA_ROT_RETRY_SECONDS", 45)))
+        except Exception:
+            return 45.0
+
     def _schedule_media_probe(self, chat_id: int) -> None:
         """Run the read-only media diagnostics once per 5 minutes (best effort)."""
         try:
@@ -1422,6 +1522,7 @@ class VoiceCallManager:
                 report = await diag.collect(
                     proxy=(str(_px.get("hostname")), int(_px.get("port")))
                     if _px else None)
+                self._last_media_report = (time.time(), report)
                 vexed = report.get("udp_dns_ok") is False
                 log = logger.error if vexed else logger.warning
                 log("[MediaProbe] chat=%s %s | %s", chat_id,
@@ -1431,6 +1532,17 @@ class VoiceCallManager:
                 })
                 if vexed:
                     self._note_host_media_evidence(chat_id, report)
+                elif (self._last_chat_breaker_open_at and
+                      time.time() - self._last_chat_breaker_open_at < 1800):
+                    # Host fine + this chat's breaker open: the network is not
+                    # the reason this process cannot join. Rebuild in place.
+                    logger.warning(
+                        "[MediaTransport] chat=%s: the host media path measures "
+                        "FINE (%s) while this chat keeps timing out in-process — "
+                        "rebuilding the native engines without a restart",
+                        chat_id, diag.format_report(report))
+                    self._schedule_engine_reset(
+                        f"host path fine, chat {chat_id} breaker open (probe)")
             except Exception as exc:  # telemetry must never break the join path
                 logger.debug("media probe failed: %r", exc)
 
@@ -1635,6 +1747,14 @@ class VoiceCallManager:
             # One-shot, throttled egress/WARP/host probe so the log itself says
             # WHY the media path is down (UDP blocked vs WARP MTU vs zombies).
             self._schedule_media_probe(int(key))
+
+            # Host measured good? Then the path is not the problem: rebuild the
+            # in-process native engines and retry quickly instead of pausing
+            # for minutes on a path that already works from a fresh process.
+            retry_in = self._discriminate_media_failure(int(key), opens)
+            if retry_in:
+                policy["media_breaker_until"] = now + retry_in
+                policy["cooldown_until"] = now + retry_in
             return True
         except Exception as exc:  # telemetry must never break a join path
             logger.debug("media transport breaker skipped: %r", exc)

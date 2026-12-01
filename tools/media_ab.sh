@@ -71,12 +71,30 @@ if [ "$RC_DIRECT" = "2" ]; then
   exit 3
 fi
 
+# The chat an ORDER is failing on (2026-12-01, order 1561: this script joined
+# its own auto-picked chat twice while every order join timed out — the two
+# facts are not comparable unless the chat is the same).
+ORDER_CHAT="$("$DOCKER" logs --tail 800 "$BOT_C" 2>&1 \
+  | grep -o 'chat=-100[0-9]\{6,\}' | tail -n 1 | cut -d= -f2)"
 say ""
 say "══════ VERDICT ══════"
 if [ "$RC_TUNNEL" = "0" ] && [ "$RC_DIRECT" = "0" ]; then
   say "both runs joined: the media path works right now."
-  say "if orders still fail, it is not this host — re-run the wave and read"
-  say "  docker logs --tail 100 $BOT_C 2>&1 | grep -E 'join_transport_failed|MediaOutage|joined successfully'"
+  say ""
+  say "These runs pick their OWN chat, so they cannot speak for an order that"
+  say "fails at live=0. Test the chat that order is failing on:"
+  if [ -n "$ORDER_CHAT" ]; then
+    say "  bash tools/media_ab.sh --chat $ORDER_CHAT"
+  else
+    say "  (no chat=-100… id in the last 800 log lines: take it from the order's"
+    say "   'chat=-100…' line and pass it after --chat)"
+  fi
+  say "and read what the bot itself decided:"
+  say "  docker logs --tail 100 $BOT_C 2>&1 | grep -E 'MediaTransport|VoiceEngineReset|MediaOutage'"
+  say ""
+  say "if that chat joins too, the difference is the RUNNING PROCESS, not the"
+  say "host: the bot rebuilds its native engines in place and retries the chat"
+  say "after VOICE_MEDIA_ROT_RETRY_SECONDS (45s) instead of pausing 240s."
   exit 0
 elif [ "$RC_TUNNEL" != "0" ] && [ "$RC_DIRECT" = "0" ]; then
   say "the tunnel is the cause: the SAME join works without WARP."
@@ -94,7 +112,11 @@ elif [ "$RC_TUNNEL" = "0" ] && [ "$RC_DIRECT" != "0" ]; then
 else
   say "both paths fail identically: the tunnel is NOT the cause."
   say "next (in this order):"
-  say "  1. another chat:   bash tools/media_ab.sh --chat -100…   (an active call)"
+  if [ -n "$ORDER_CHAT" ]; then
+    say "  1. the order's chat: bash tools/media_ab.sh --chat $ORDER_CHAT"
+  else
+    say "  1. another chat:     bash tools/media_ab.sh --chat   (then its -100… id)"
+  fi
   say "  2. presence only:  docker exec $BOT_C $PYBIN tools/prod_join_probe.py --presence-only"
   say "  3. the call itself: is the voice chat still live, and are our accounts members?"
   exit 1
