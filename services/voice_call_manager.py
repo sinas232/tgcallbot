@@ -63,6 +63,13 @@ from pyrogram.raw import functions, types
 from pytgcalls import PyTgCalls, filters as pytgcalls_filters
 from pytgcalls.types import AudioQuality, ChatUpdate, MediaStream, StreamEnded
 from pytgcalls.types.raw import AudioParameters
+try:
+    from pytgcalls.types.raw import AudioStream as _RawAudioStream, Stream as _RawStream
+    from ntgcalls import MediaSource as _NtgMediaSource
+except Exception:  # optional in stubbed unit tests without native wheels
+    _RawAudioStream = None
+    _RawStream = None
+    _NtgMediaSource = None
 
 from database import DatabaseManager
 from security import SecurityManager
@@ -986,6 +993,8 @@ class VoiceCallManager:
         # When the per-chat media breaker last opened; used to decide whether a
         # green host measurement is evidence of process rot.
         self._last_chat_breaker_open_at: float = 0.0
+        self._last_chat_breaker_chat_id: Optional[int] = None
+        self._last_chat_breaker_opens: int = 0
         self._reaped_total = 0
         self._listener_bindings: Set[Tuple[int, int]] = set()
         self._listener_trials: Dict[int, Tuple[int, float]] = {}
@@ -1193,19 +1202,26 @@ class VoiceCallManager:
             if wait_for <= 0:
                 return 0.0
             inline_max = max(0.0, float(getattr(Config, "VOICE_STRATEGY_INLINE_WAIT_MAX", 45)))
+            failure_cls = policy.get("failure_class", "unknown")
+        self._vc_event_log(None, None, "strategy_cooldown_wait", {
+            "chat_id": int(chat_id), "wait_seconds": round(wait_for, 1),
+            "inline_max": inline_max,
+            "failure_class": failure_cls,
+            "deferred": wait_for > inline_max,
+        })
+        if wait_for > inline_max:
             logger.warning(
-                "[VoiceStrategy] chat=%s cooldown active; waiting %.1fs (failure=%s)",
-                chat_id, min(wait_for, inline_max), policy.get("failure_class", "unknown"),
+                "[VoiceStrategy] chat=%s cooldown active (%.1fs remaining > inline cap %.1fs); "
+                "deferring without sleeping (failure=%s)",
+                chat_id, wait_for, inline_max, failure_cls,
             )
-            self._vc_event_log(None, None, "strategy_cooldown_wait", {
-                "chat_id": int(chat_id), "wait_seconds": round(wait_for, 1),
-                "inline_max": inline_max,
-                "failure_class": policy.get("failure_class"),
-            })
-            if wait_for > inline_max:
-                return wait_for - inline_max
-            await asyncio.sleep(wait_for)
-            return 0.0
+            return wait_for
+        logger.warning(
+            "[VoiceStrategy] chat=%s cooldown active; waiting %.1fs (failure=%s)",
+            chat_id, wait_for, failure_cls,
+        )
+        await asyncio.sleep(wait_for)
+        return 0.0
 
     def media_transport_blocked_seconds(self, chat_id: int) -> float:
         """Seconds the media-transport breaker still blocks this chat (0 = open).
@@ -1250,22 +1266,39 @@ class VoiceCallManager:
             return stats
         self._engine_reset_inflight = True
         try:
-            for account_id in list(self.clients.keys()):
+            candidate_ids = sorted(
+                set(self.clients.keys()) | set(self.pyrogram_clients.keys())
+            )
+            for account_id in candidate_ids:
                 stats["candidates"] += 1
                 try:
-                    if self._account_has_other_calls(account_id):
+                    if (self._account_has_other_calls(account_id, None)
+                            or self._busy_accounts.get(account_id)
+                            or any(aid == account_id for aid, _ in self._inflight_joins)):
                         stats["skipped_live"] += 1
                         continue
-                except Exception:
+                except Exception as exc:
+                    logger.debug(
+                        "[VoiceEngineReset] acc=%s live-call check failed (skipping): %r",
+                        account_id, exc,
+                    )
                     stats["skipped_live"] += 1
                     continue
                 try:
-                    await self._cleanup_client(account_id, force=True)
-                    stats["closed"] += 1
+                    cleaned = await self._cleanup_client(account_id, None, force=True)
+                    if cleaned is False:
+                        stats["skipped_live"] += 1
+                    else:
+                        stats["closed"] += 1
                 except Exception as exc:
                     stats["failed"] += 1
                     logger.debug("[VoiceEngineReset] acc=%s teardown failed: %r",
                                  account_id, exc)
+            try:
+                from services.host_resources import reap_zombie_children
+                reap_zombie_children()
+            except Exception as exc:
+                logger.debug("[VoiceEngineReset] zombie reap skipped: %r", exc)
             # Cached views are keyed by chat, not by engine: after a rebuild they
             # describe a process that no longer exists.
             for name in ("_chat_info_cache", "_active_call_cache",
@@ -1389,18 +1422,28 @@ class VoiceCallManager:
         """
         if self._media_outage is None:
             return
-        if report.get("udp_dns_ok") is not False:
-            # Only a measurement may open this: a report that did not conclude
-            # "no UDP egress" (True, or None while still inconclusive) must not
-            # pause every order on the host.
+        udp_dead = report.get("udp_dns_ok") is False
+        proxy_dead = report.get("proxy_ok") is False
+        if not udp_dead and not proxy_dead:
+            # Only a direct measurement may open this: a report that did not
+            # conclude "no UDP egress" or "dead local proxy" (True, or None
+            # while still inconclusive) must not pause every order on the host.
             return
         detail = (f"udp_replies={report.get('udp_replies')} "
                   f"warp_mtu={report.get('warp_mtu')} "
                   f"proxy={report.get('proxy_ok')}")
+        if udp_dead:
+            evidence_src = (
+                "media_diag:send_failed"
+                if report.get("udp_error") == "send_failed"
+                else "media_diag:no_udp"
+            )
+            cause_msg = "UDP egress is dead"
+        else:
+            evidence_src = "media_diag:proxy_dead"
+            cause_msg = "local SOCKS5 proxy is unreachable"
         try:
-            opened = self._media_outage.note_host_evidence(
-                detail, "media_diag:send_failed"
-                if report.get("udp_error") == "send_failed" else "media_diag:no_udp")
+            opened = self._media_outage.note_host_evidence(detail, evidence_src)
         except Exception as exc:  # telemetry must never break the join path
             logger.debug("media outage host evidence failed: %r", exc)
             return
@@ -1409,10 +1452,10 @@ class VoiceCallManager:
         status = self._media_outage.status()
         logger.error(
             "[MediaOutage] HOST EVIDENCE: the media probe measured %s for chat=%s "
-            "— UDP egress is dead for every account, so no join can complete. "
+            "— %s for every account, so no join can complete. "
             "Pausing ALL voice joins for %ss (open #%s, canary every %ss). Cure: "
             "`bash tools/warp_diag.sh --repair`.",
-            detail, chat_id, status.get("blocked_seconds"),
+            detail, chat_id, cause_msg, status.get("blocked_seconds"),
             status.get("opens"),
             getattr(Config, "VOICE_MEDIA_OUTAGE_CANARY_SECONDS", 90),
         )
@@ -1420,7 +1463,7 @@ class VoiceCallManager:
             "chat_id": int(chat_id), **status, **report,
         })
         # The "restart fixes it" cure, in place: rebuild the native engines.
-        self._schedule_engine_reset("host evidence: media probe measured no UDP")
+        self._schedule_engine_reset(f"host evidence: media probe measured {cause_msg}")
 
     def _host_media_path_ok(self, max_age: float = 1800.0) -> Optional[bool]:
         """Did the last full measurement say the HOST's media path is fine?
@@ -1523,26 +1566,61 @@ class VoiceCallManager:
                     proxy=(str(_px.get("hostname")), int(_px.get("port")))
                     if _px else None)
                 self._last_media_report = (time.time(), report)
-                vexed = report.get("udp_dns_ok") is False
+                vexed = (
+                    report.get("udp_dns_ok") is False
+                    or report.get("proxy_ok") is False
+                )
+                host_measured_ok = (
+                    report.get("udp_dns_ok") is True
+                    and report.get("proxy_ok") is not False
+                )
                 log = logger.error if vexed else logger.warning
-                log("[MediaProbe] chat=%s %s | %s", chat_id,
-                    diag.format_report(report), diag.verdict(report))
+                # format_report() already includes `| verdict(report)`.
+                log("[MediaProbe] chat=%s %s", chat_id, diag.format_report(report))
                 self._vc_event_log(None, None, "media_probe", {
                     "chat_id": int(chat_id), **report,
                 })
                 if vexed:
                     self._note_host_media_evidence(chat_id, report)
-                elif (self._last_chat_breaker_open_at and
-                      time.time() - self._last_chat_breaker_open_at < 1800):
-                    # Host fine + this chat's breaker open: the network is not
-                    # the reason this process cannot join. Rebuild in place.
-                    logger.warning(
-                        "[MediaTransport] chat=%s: the host media path measures "
-                        "FINE (%s) while this chat keeps timing out in-process — "
-                        "rebuilding the native engines without a restart",
-                        chat_id, diag.format_report(report))
-                    self._schedule_engine_reset(
-                        f"host path fine, chat {chat_id} breaker open (probe)")
+                elif (host_measured_ok
+                      and self._last_chat_breaker_open_at
+                      and time.time() - self._last_chat_breaker_open_at < 1800):
+                    # Host measured genuinely FINE while a chat breaker recently
+                    # opened (handles the first-open case where _last_media_report
+                    # was None when _discriminate_media_failure ran synchronously).
+                    opens = (
+                        self._last_chat_breaker_opens
+                        if self._last_chat_breaker_chat_id == int(chat_id)
+                        else 1
+                    )
+                    if opens >= 2:
+                        logger.error(
+                            "[MediaTransport] chat=%s: the host media path measures "
+                            "FINE (%s) and engines were already rebuilt, yet this "
+                            "chat keeps timing out. That is the chat, not the host — "
+                            "verify with: bash tools/media_ab.sh --chat %s",
+                            chat_id, diag.format_report(report), chat_id,
+                        )
+                    else:
+                        retry_in = max(
+                            15.0,
+                            float(getattr(Config, "VOICE_MEDIA_ROT_RETRY_SECONDS", 45)),
+                        )
+                        logger.warning(
+                            "[MediaTransport] chat=%s: the host media path measures "
+                            "FINE (%s) while this chat keeps timing out in-process — "
+                            "rebuilding the native engines without a restart (retry in %ss)",
+                            chat_id, diag.format_report(report), int(retry_in),
+                        )
+                        self._schedule_engine_reset(
+                            f"host path fine, chat {chat_id} breaker open (probe)")
+                        pol = self._strategy_cache.get(str(int(chat_id)))
+                        if isinstance(pol, dict):
+                            short_until = time.time() + retry_in
+                            if float(pol.get("media_breaker_until", 0) or 0) > short_until:
+                                pol["media_breaker_until"] = short_until
+                            if float(pol.get("cooldown_until", 0) or 0) > short_until:
+                                pol["cooldown_until"] = short_until
             except Exception as exc:  # telemetry must never break the join path
                 logger.debug("media probe failed: %r", exc)
 
@@ -1744,6 +1822,12 @@ class VoiceCallManager:
                 "open_count": opens,
                 "detail": (policy.get("last_transport_error") or "")[:160],
             })
+            # Record breaker open timestamp/count BEFORE firing the async probe
+            # so a first-open probe (when _last_media_report is still None) knows
+            # a chat breaker just opened once it finishes measuring.
+            self._last_chat_breaker_open_at = now
+            self._last_chat_breaker_chat_id = int(key)
+            self._last_chat_breaker_opens = int(opens)
             # One-shot, throttled egress/WARP/host probe so the log itself says
             # WHY the media path is down (UDP blocked vs WARP MTU vs zombies).
             self._schedule_media_probe(int(key))
@@ -3089,7 +3173,7 @@ class VoiceCallManager:
             f"engine startup failed after {attempts} attempt(s): {detail}"
         ) from last_exc
 
-    async def _cleanup_client(self, account_id: int, order_id: Optional[int] = None, force: bool = False) -> None:
+    async def _cleanup_client(self, account_id: int, order_id: Optional[int] = None, force: bool = False) -> bool:
         # IMPORTANT: use the SAME per-account lock as the warmup/create path.
         # Previously we popped the client (and even removed its lock) BEFORE
         # disconnecting it. A new wave could connect to that key while the old
@@ -3102,7 +3186,7 @@ class VoiceCallManager:
                 # order may still be in JOINING before it has an active binding.
                 # Monitor bookkeeping can temporarily lose active_calls while
                 # the durable joined slot still exists. Never pop its engine.
-                return
+                return False
             pytg = self.clients.pop(account_id, None)
             if pytg:
                 # PyTgCalls 2.x has no stop(); leave its held calls before
@@ -3121,11 +3205,12 @@ class VoiceCallManager:
                 if app and not await _disconnect_voice_app(app):
                     self._quarantined_accounts.add(account_id)
                     logger.critical("acc=%s cleanup disconnect unconfirmed; keeping auth-key hold", account_id)
-                    return
+                    return False
                 self.pyrogram_clients.pop(account_id, None)
                 session_ownership.release_voice(account_id, disconnected=app is not None)
                 self._session_cache.pop(account_id, None)
                 self._quarantined_accounts.discard(account_id)
+            return True
 
     # ─── Conservative idle-client maintenance ───
 
@@ -3985,6 +4070,52 @@ class VoiceCallManager:
             logger.info("[VoiceListener] chat=%s canary survived probe; listener allowed", chat_id)
             self._vc_event_log(None, account_id, "listener_proven", {"chat_id": chat_id})
 
+    @staticmethod
+    def _build_media_silence_stream() -> MediaStream:
+        loop_flag = (
+            _SILENCE_FFMPEG_LOOP_PARAMS
+            if getattr(Config, "VOICE_SILENCE_LOOP", True)
+            else _SILENCE_FFMPEG_THREADS_PARAMS
+        )
+        return MediaStream(
+            SILENT_AUDIO_PATH,
+            audio_parameters=_SILENCE_AUDIO_PARAMS,
+            video_flags=MediaStream.Flags.IGNORE,
+            ffmpeg_parameters=loop_flag,
+        )
+
+    @classmethod
+    def _build_silence_stream(cls) -> Tuple[Any, bool]:
+        """Build the silence stream, preferring raw /dev/zero FILE source on POSIX.
+
+        Passing a raw ``Stream(microphone=AudioStream(MediaSource.FILE, '/dev/zero', ...))``
+        feeds identical s16le zero PCM frames directly to ntgcalls' FileReader:
+          * skips pytgcalls' per-join ``ffprobe -h full`` / ``ffprobe`` / ``ffmpeg -h full``
+            subprocesses (each has a bare 20s ``TimeoutError`` trap in pytgcalls 2.3.x);
+          * avoids spawning one ``ffmpeg`` child per active call via boost::process
+            (zero ffmpeg/ffprobe zombies and zero ``SIGCHLD`` handler clobbering).
+        Falls back cleanly to ``MediaStream(SILENT_AUDIO_PATH, ...)`` on non-POSIX,
+        stubbed test environments, or when ``VOICE_SILENCE_RAW_ZERO=false``.
+        """
+        if (getattr(Config, "VOICE_SILENCE_RAW_ZERO", True)
+                and getattr(Config, "VOICE_SILENCE_LOOP", True)
+                and os.name == "posix"
+                and os.path.exists("/dev/zero")
+                and _RawStream is not None
+                and _RawAudioStream is not None
+                and _NtgMediaSource is not None):
+            return (
+                _RawStream(
+                    microphone=_RawAudioStream(
+                        media_source=_NtgMediaSource.FILE,
+                        path="/dev/zero",
+                        parameters=_SILENCE_AUDIO_PARAMS,
+                    )
+                ),
+                True,
+            )
+        return cls._build_media_silence_stream(), False
+
     async def _play_silence(self, pytg: PyTgCalls, chat_id: int,
                             account_id: Optional[int] = None) -> None:
         """Join as a verified listener canary, or loop media silence.
@@ -4025,24 +4156,24 @@ class VoiceCallManager:
                     # issue a second JoinGroupCall just to attempt a fallback.
                     raise
                 # Fallback on the SAME bound engine (set_stream_sources).
-        # Always cap ffmpeg at a single decode thread (CPU). When looping is on
-        # we also add ``-stream_loop -1``; otherwise fall back to the
-        # threads-only input options so the non-loop path is still bounded.
-        loop_flag = (
-            _SILENCE_FFMPEG_LOOP_PARAMS
-            if getattr(Config, "VOICE_SILENCE_LOOP", True)
-            else _SILENCE_FFMPEG_THREADS_PARAMS
-        )
+        silence_stream, is_raw_zero = self._build_silence_stream()
         try:
-            await pytg.play(
-                int(chat_id),
-                MediaStream(
-                    SILENT_AUDIO_PATH,
-                    audio_parameters=_SILENCE_AUDIO_PARAMS,
-                    video_flags=MediaStream.Flags.IGNORE,
-                    ffmpeg_parameters=loop_flag,
-                ),
+            await pytg.play(int(chat_id), silence_stream)
+        except FileNotFoundError as fnf_exc:
+            if not is_raw_zero:
+                raise
+            logger.warning(
+                "raw /dev/zero silence failed chat=%s (%s); falling back to MediaStream(%s)",
+                chat_id, fnf_exc, SILENT_AUDIO_PATH,
             )
+            try:
+                await pytg.play(int(chat_id), self._build_media_silence_stream())
+            except Exception as e:
+                s = str(e).lower()
+                if "already" in s and ("join" in s or "stream" in s or "call" in s):
+                    return
+                logger.debug("voice media negotiation failed chat=%s: %s", chat_id, e)
+                raise
         except Exception as e:
             s = str(e).lower()
             if "already" in s and ("join" in s or "stream" in s or "call" in s):
@@ -4568,8 +4699,20 @@ class VoiceCallManager:
             return "cancelled", "join task was cancelled"
         if exc is None:
             return "confirmed", ""
-        detail = str(exc).strip() or type(exc).__name__
-        return "failed", f"{type(exc).__name__}: {detail[:160]}"
+        exc_name = type(exc).__name__
+        detail = str(exc).strip()
+        if not detail or detail == exc_name:
+            # Pinpoint where a bare TimeoutError/OSError originated instead of
+            # logging the redundant "TimeoutError: TimeoutError".
+            last_tb = exc.__traceback__
+            while last_tb is not None and last_tb.tb_next is not None:
+                last_tb = last_tb.tb_next
+            if last_tb is not None:
+                fr = last_tb.tb_frame
+                fname = os.path.basename(fr.f_code.co_filename)
+                return "failed", f"{exc_name} at {fname}:{last_tb.tb_lineno} ({fr.f_code.co_name})"
+            return "failed", exc_name
+        return "failed", f"{exc_name}: {detail[:160]}"
 
     async def _finish_media_join(
         self, order_id: int, account_id: int, chat_id: int, app: Client,
@@ -4717,10 +4860,17 @@ class VoiceCallManager:
                     self._forget_inflight_join(join_key)
                     raise
                 except asyncio.TimeoutError:
-                    # Media join still propagating → Telegram may have already
-                    # registered the user.  Fall back to the presence listing
-                    # for a bounded grace window, then give up this attempt.
-                    self._vc_event_log(order_id, account_id, "join_in_flight", {"chat_id": chat_id})
+                    # Python 3.11 aliases asyncio.TimeoutError to TimeoutError:
+                    # distinguish wait_for timing out while play() is still
+                    # running from an inner TimeoutError already raised by play()
+                    # (e.g. pytgcalls/ffmpeg.py 20s subprocess timeout).
+                    if join_task.done():
+                        self._vc_event_log(order_id, account_id, "join_inner_timeout", {
+                            "chat_id": int(chat_id),
+                            "elapsed_s": round(time.monotonic() - join_started_at, 2),
+                        })
+                    else:
+                        self._vc_event_log(order_id, account_id, "join_in_flight", {"chat_id": chat_id})
                 except Exception as e:
                     err_str = str(e)
                     if not err_str:
@@ -4760,7 +4910,11 @@ class VoiceCallManager:
                 # True registers the account. On grace expiry the bounded retry
                 # layer recovers with backoff.
                 self._set_state(order_id, account_id, VERIFYING, "verifying presence")
-                for verify_attempt in range(VOICE_VERIFICATION_GRACE_CHECKS):
+                # If play() already terminated with an exception (e.g. an inner
+                # TimeoutError before JoinGroupCall completed), do a single fast
+                # presence check instead of sleeping through all grace rounds.
+                grace_checks = 1 if join_task.done() else VOICE_VERIFICATION_GRACE_CHECKS
+                for verify_attempt in range(grace_checks):
                     status = await self._is_in_voice_call(app, chat_id)
                     last_presence = {True: "present", False: "absent"}.get(status, "unknown")
                     if status is True:
@@ -4774,7 +4928,7 @@ class VoiceCallManager:
                             self._forget_inflight_join(join_key)
                             return True, "Joined"
                     # None (unknown) / False → keep waiting until grace expires.
-                    if verify_attempt + 1 < VOICE_VERIFICATION_GRACE_CHECKS:
+                    if verify_attempt + 1 < grace_checks:
                         await asyncio.sleep(VOICE_VERIFICATION_GRACE_INTERVAL)
 
                 # ── AUTHORITATIVE MEDIA RESULT (incident 2026-10-26) ──────

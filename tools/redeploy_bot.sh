@@ -44,7 +44,7 @@
 set -uo pipefail
 
 REPO="${BOT_REDEPLOY_REPO:-/opt/tgcallbot}"
-BRANCH="${BOT_REDEPLOY_BRANCH:-arena/09c2b04d-tgcallbot}"
+BRANCH="${BOT_REDEPLOY_BRANCH:-arena/4238e29f-tgcallbot}"
 CONTAINER="${BOT_REDEPLOY_CONTAINER:-telegram_bot_container}"
 COMPOSE_FILE="${BOT_REDEPLOY_COMPOSE:-docker-compose.yml}"
 DOCKER="${BOT_REDEPLOY_DOCKER:-docker}"
@@ -137,7 +137,9 @@ if [ "$STATUS_ONLY" = "1" ]; then
   echo "repo HEAD      : $("$GIT" rev-parse --short HEAD 2>/dev/null || echo '?')"
   echo "origin/$BRANCH: $("$GIT" rev-parse --short "origin/$BRANCH" 2>/dev/null || echo 'not fetched')"
   if [ -n "$started" ] && [ "$started" != "<no value>" ]; then
-    marker="$(run "$DOCKER" logs --since "$started" --tail 400 "$CONTAINER" 2>&1 | grep -m1 'running commit' || true)"
+    # Omit --tail here: the commit banner is printed ONCE at startup, so on a
+    # multi-hour container `--tail 400` slices off the very line we need.
+    marker="$(run "$DOCKER" logs --since "$started" "$CONTAINER" 2>&1 | grep -m1 'running commit' || true)"
   else
     marker="$(run "$DOCKER" logs --tail 400 "$CONTAINER" 2>&1 | grep -m1 'running commit' || true)"
   fi

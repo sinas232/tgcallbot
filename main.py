@@ -1884,16 +1884,25 @@ async def main_loop():
     logger.info("🛑 Shutdown complete.")
 
 if __name__ == "__main__":
-    # Build the event loop explicitly. Prefer an EXPLICIT uvloop loop (fast
-    # libuv backend, lower CPU under many concurrent voice tasks) when uvloop
-    # is available; this avoids the deprecated get_event_loop() path that can
-    # recurse under uvloop's policy. Fall back to the stock asyncio loop.
-    if _UVLOOP is not None:
+    # Build the event loop explicitly. Default to the standard asyncio loop:
+    # ntgcalls (boost::process::v2) overwrites the process-wide SIGCHLD handler
+    # via boost::asio::signal_set; under uvloop, when that overlaps any active
+    # asyncio.create_subprocess_exec (e.g. pytgcalls ffprobe/ffmpeg, pg_dump),
+    # uvloop misses child exit permanently and every subsequent subprocess hangs
+    # until timeout leaving zombie children until restart. Set USE_UVLOOP=true
+    # only when explicitly benchmarking libuv.
+    if _UVLOOP is not None and getattr(Config, "USE_UVLOOP", False):
         loop = _UVLOOP.new_event_loop()
-        logger.info("uvloop active as the asyncio event loop (libuv backend)")
+        logger.info("uvloop active as the asyncio event loop (libuv backend; USE_UVLOOP=true)")
     else:
         loop = asyncio.new_event_loop()
-        logger.info("using the default asyncio event loop (uvloop unavailable)")
+        if _UVLOOP is not None:
+            logger.info(
+                "using the default asyncio event loop "
+                "(USE_UVLOOP=false — avoids SIGCHLD conflict with ntgcalls/boost::process)"
+            )
+        else:
+            logger.info("using the default asyncio event loop (uvloop unavailable)")
     asyncio.set_event_loop(loop)
     # ── Non-blocking logging (same incident, the actual trap) ────────────
     # Logging writes happen on the event loop thread. On 2026-11-28 the

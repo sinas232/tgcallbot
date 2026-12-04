@@ -42,27 +42,45 @@ def _dns_response_matches(packet: bytes, sender: tuple, ip: str, port: int,
     return (received_id == transaction_id and bool(flags & 0x8000) and questions == 1)
 
 
+class _DnsUdpProtocol(asyncio.DatagramProtocol):
+    def __init__(self, ip: str, port: int, txid: int, fut: asyncio.Future) -> None:
+        self._ip = ip
+        self._port = port
+        self._txid = txid
+        self._fut = fut
+
+    def datagram_received(self, data: bytes, addr: tuple) -> None:
+        if not self._fut.done() and _dns_response_matches(data, addr, self._ip, self._port, self._txid):
+            self._fut.set_result(True)
+
+    def error_received(self, exc: Exception) -> None:
+        if not self._fut.done():
+            self._fut.set_result(False)
+
+
 async def probe(ip: str, port: int) -> bool:
     loop = asyncio.get_running_loop()
     transaction_id = secrets.randbits(16)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setblocking(False)
+    transport = None
     try:
-        await loop.sock_sendto(sock, _dns_query(transaction_id=transaction_id), (ip, port))
-        deadline = loop.time() + TIMEOUT_S
-        while loop.time() < deadline:
-            try:
-                reply, source = await asyncio.wait_for(
-                    loop.sock_recvfrom(sock, 4096), timeout=max(0.0, deadline - loop.time()))
-            except asyncio.TimeoutError:
-                return False
-            if _dns_response_matches(reply, source, ip, port, transaction_id):
-                return True
-        return False
-    except OSError:
+        sock.bind(('0.0.0.0', 0))
+        fut: asyncio.Future = loop.create_future()
+        transport, _ = await loop.create_datagram_endpoint(
+            lambda: _DnsUdpProtocol(ip, port, transaction_id, fut),
+            sock=sock,
+        )
+        sock = None
+        transport.sendto(_dns_query(transaction_id=transaction_id), (ip, port))
+        return bool(await asyncio.wait_for(fut, timeout=TIMEOUT_S))
+    except (asyncio.TimeoutError, OSError):
         return False
     finally:
-        sock.close()
+        if transport is not None:
+            transport.close()
+        if sock is not None:
+            sock.close()
 
 
 async def main() -> int:

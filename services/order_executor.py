@@ -1163,9 +1163,18 @@ class OrderExecutor:
 	            pass
 
 	        # Pipeline: warm the NEXT wave's Pyrogram clients while this wave
-	        # is joining (client start is the slowest single step).
+	        # is joining (client start is the slowest single step). Skip lookahead
+	        # prewarming while previous waves delivered zero joins or while a host
+	        # media outage/canary is active — opening extra idle clients into a
+	        # failing path only inflates RSS and proxy handshakes.
 	        warm_task: Optional[asyncio.Task] = None
-	        if candidates and (not sequential or getattr(Config, "VOICE_JOIN_SEQUENTIAL_PREWARM", False)):
+	        _allow_prewarm = (
+	            bool(candidates)
+	            and zero_join_waves == 0
+	            and _m_blocked <= 0
+	            and (not sequential or getattr(Config, "VOICE_JOIN_SEQUENTIAL_PREWARM", False))
+	        )
+	        if _allow_prewarm:
 	            in_flight_ids = {c["id"] for c in candidates if c.get("id")}
 	            lookahead = self._voice_candidates(
 	                order_id, 1 if sequential else max(1, window * 2),
@@ -1607,7 +1616,19 @@ class OrderExecutor:
 	                pass
 	            break
 
-	        # Wave fully resolved → recompute authoritative live count, adapt.
+	        # Wave fully resolved → release failed/non-live wave candidates from
+	        # cross-order reservation when every task settled so idle clients can
+	        # be reaped and reset_media_engines() can tear them down between waves.
+	        if not pending_unsettled:
+	            try:
+	                await vcm.reserve_accounts(
+	                    order_id, set(vcm.get_active_account_ids(order_id))
+	                )
+	            except Exception as _res_err:
+	                logger.debug(
+	                    "Order %s: post-wave reservation trim failed: %r",
+	                    order_id, _res_err,
+	                )
 	        live = int(vcm.get_active_count(order_id))
 	        wave_duration = time.monotonic() - wave_started
 	        # The wave error-rate drives the adaptive window.  Account-specific

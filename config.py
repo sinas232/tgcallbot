@@ -348,6 +348,18 @@ class Config:
     # die of EOF and an order of ANY length stays inside the call.
     VOICE_SILENCE_SECONDS = int(os.getenv('VOICE_SILENCE_SECONDS', '30'))
     VOICE_SILENCE_LOOP = os.getenv('VOICE_SILENCE_LOOP', 'true').strip().lower() in ('1', 'true', 'yes', 'on')
+    # Feed raw s16le silence directly from /dev/zero via ntgcalls MediaSource.FILE
+    # on POSIX instead of running MediaStream (ffprobe -h full / ffprobe / ffmpeg
+    # subprocesses on every join + one ffmpeg child per active call). Eliminates
+    # ffmpeg/ffprobe zombies and boost::process SIGCHLD clobbering. Set to false
+    # to force the legacy MediaStream(silence.wav) + ffmpeg path.
+    VOICE_SILENCE_RAW_ZERO = os.getenv('VOICE_SILENCE_RAW_ZERO', 'true').strip().lower() in ('1', 'true', 'yes', 'on')
+    # Event loop backend: default is stdlib asyncio (ThreadedChildWatcher does not
+    # depend on SIGCHLD). ntgcalls/boost::process overwrites the process-global
+    # SIGCHLD handler with boost::asio::signal_set; under uvloop, if that happens
+    # while any asyncio.create_subprocess_exec is active, uvloop loses SIGCHLD
+    # permanently and every future subprocess hangs for 20s with bare TimeoutError.
+    USE_UVLOOP = os.getenv('USE_UVLOOP', 'false').strip().lower() in ('1', 'true', 'yes', 'on')
     # ── Stay-alive audio format (CPU) ────────────────────────────────────
     # The silence stream is fed to ntgcalls as AudioParameters(bitrate=<rate>,
     # channels=<n>).  MONO (1) roughly halves Opus encode CPU vs stereo, and a

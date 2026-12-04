@@ -73,6 +73,8 @@ class MediaOutageBreaker:
         self._now = now or time.time
         self._chats: Dict[str, float] = {}
         self._accounts: Dict[str, float] = {}
+        self._last_open_chats: list[str] = []
+        self._last_open_accounts: list[str] = []
         self._until: float = 0.0
         self._since: float = 0.0
         self._opens: int = 0
@@ -138,8 +140,11 @@ class MediaOutageBreaker:
         self._until = now + cooldown
         canary = max(30.0, float(_cfg("VOICE_MEDIA_OUTAGE_CANARY_SECONDS", 90)))
         self._next_canary = now + min(canary, cooldown / 2 or canary)
-        # A new open must be re-corroborated from scratch: keeping the old
-        # names would let one stale failure reopen it alone.
+        # Preserve the triggering corroboration sets for status()/logging right
+        # after opening, while clearing live counters so a future reopen must
+        # be re-corroborated from scratch.
+        self._last_open_chats = sorted(self._chats.keys())
+        self._last_open_accounts = sorted(self._accounts.keys())
         self._chats = {}
         self._accounts = {}
         self._persist(now)
@@ -178,6 +183,7 @@ class MediaOutageBreaker:
             if self._until or self._chats or self._accounts:
                 self._persist(float(self._now()), open_override=False)
             self._chats, self._accounts = {}, {}
+            self._last_open_chats, self._last_open_accounts = [], []
             self._until = 0.0
             self._next_canary = 0.0
             self._down_since = 0.0
@@ -254,14 +260,21 @@ class MediaOutageBreaker:
 
     def status(self) -> Dict[str, Any]:
         now = float(self._now()) if callable(self._now) else time.time()
+        is_open = self._until > now
+        chats = sorted(self._chats.keys())
+        accounts = sorted(self._accounts.keys())
+        if is_open and not chats and self._last_open_chats:
+            chats = list(self._last_open_chats)
+        if is_open and not accounts and self._last_open_accounts:
+            accounts = list(self._last_open_accounts)
         return {
-            "open": self._until > now,
+            "open": is_open,
             "until": round(self._until, 3),
             "blocked_seconds": int(max(0.0, self._until - now)),
             "down_for_seconds": int(self.down_for(now)),
             "opens": self._opens,
-            "chats": sorted(self._chats.keys()),
-            "accounts": sorted(self._accounts.keys()),
+            "chats": chats,
+            "accounts": accounts,
             "last_error": self._last_error,
             "evidence": self._evidence,
         }
@@ -279,6 +292,7 @@ class MediaOutageBreaker:
                         else bool(open_override),
                 "since": round(self._since, 3),
                 "until": round(self._until, 3),
+                "down_for_seconds": int(self.down_for(now)),
                 "opens": self._opens,
                 "last_error": self._last_error,
                 "evidence": self._evidence,

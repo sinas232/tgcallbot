@@ -69,6 +69,37 @@ def _dns_reply_matches(packet: bytes, sender: Tuple, ip: str, port: int,
     return received_id == transaction_id and bool(flags & 0x8000) and questions == 1
 
 
+class _DnsUdpProtocol(asyncio.DatagramProtocol):
+    """Minimal single-query UDP DNS receiver compatible with both asyncio and uvloop.
+
+    ``uvloop`` never implemented ``loop.sock_sendto`` / ``loop.sock_recvfrom``
+    (raises ``NotImplementedError`` on every call), which previously masked all
+    live probes as ``udp_dns_ok=None udp_replies=0/3``. ``create_datagram_endpoint``
+    is supported across stdlib asyncio, uvloop, and Windows ProactorEventLoop.
+    """
+
+    def __init__(self, ip: str, port: int, transaction_id: int,
+                 result_fut: "asyncio.Future[Tuple[Optional[bool], str]]") -> None:
+        self._ip = ip
+        self._port = port
+        self._txid = transaction_id
+        self._fut = result_fut
+
+    def datagram_received(self, data: bytes, addr: Tuple[Any, ...]) -> None:
+        if self._fut.done():
+            return
+        if _dns_reply_matches(data, addr, self._ip, self._port, self._txid):
+            self._fut.set_result((True, ""))
+
+    def error_received(self, exc: Exception) -> None:
+        if self._fut.done():
+            return
+        if isinstance(exc, OSError):
+            self._fut.set_result((None, f"send_failed:{exc.__class__.__name__}"))
+        else:
+            self._fut.set_result((None, f"unknown:{exc.__class__.__name__}"))
+
+
 async def probe_udp_dns_detail(ip: str = DEFAULT_PROBE[0], port: int = DEFAULT_PROBE[1],
                                timeout: float = PROBE_TIMEOUT_S,
                                name: bytes = b"example.com") -> Tuple[Optional[bool], str]:
@@ -79,37 +110,39 @@ async def probe_udp_dns_detail(ip: str = DEFAULT_PROBE[0], port: int = DEFAULT_P
     ``(None, "send_failed:ENETUNREACH")``
                             the kernel refused to send it at all
 
-    That last case is the one that lied on prod (2026-12-01, order 1561): all
-    three probes raised ``OSError`` — the WARP interface still existed (its MTU
-    was readable, ``warp_mtu=1280``) but there was no usable route — and the
-    report said ``udp_dns_ok=None ... Diagnostics inconclusive`` for a host
-    whose UDP path was completely dead. "I could not even send a packet" is a
-    measurement, not an absence of one.
+    Uses ``loop.create_datagram_endpoint`` (not ``loop.sock_sendto``) so the
+    probe works identically under both stdlib ``asyncio`` and ``uvloop``.
     """
     sock = None
+    transport = None
     try:
         transaction_id = secrets.randbits(16)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setblocking(False)
+        sock.bind(("0.0.0.0", 0))
         loop = asyncio.get_running_loop()
-        await loop.sock_sendto(sock, _dns_query(name, transaction_id), (ip, port))
-        deadline = loop.time() + max(0.1, float(timeout))
-        while loop.time() < deadline:
-            try:
-                reply, sender = await asyncio.wait_for(
-                    loop.sock_recvfrom(sock, 4096),
-                    timeout=max(0.05, deadline - loop.time()),
-                )
-            except asyncio.TimeoutError:
-                return False, "timeout"
-            if _dns_reply_matches(reply, sender, ip, port, transaction_id):
-                return True, ""
-        return False, "timeout"
+        result_fut: "asyncio.Future[Tuple[Optional[bool], str]]" = loop.create_future()
+        transport, _ = await loop.create_datagram_endpoint(
+            lambda: _DnsUdpProtocol(ip, port, transaction_id, result_fut),
+            sock=sock,
+        )
+        # transport now owns `sock`.
+        sock = None
+        transport.sendto(_dns_query(name, transaction_id), (ip, port))
+        try:
+            return await asyncio.wait_for(result_fut, timeout=max(0.1, float(timeout)))
+        except asyncio.TimeoutError:
+            return False, "timeout"
     except OSError as exc:
         return None, f"send_failed:{exc.__class__.__name__}"
-    except (RuntimeError, ValueError) as exc:
+    except (RuntimeError, ValueError, NotImplementedError) as exc:
         return None, f"unknown:{exc.__class__.__name__}"
     finally:
+        if transport is not None:
+            try:
+                transport.close()
+            except OSError:
+                pass
         if sock is not None:
             try:
                 sock.close()
@@ -427,4 +460,10 @@ def format_report(report: Dict[str, Any]) -> str:
              f"proxy={proxy_txt}"]
     if report.get("proxy_target"):
         parts.append(f"proxy_target={report.get('proxy_target')}")
+    if report.get("udp_dns_ok") is not True and report.get("udp_reasons"):
+        raw_reasons = report.get("udp_reasons")
+        vals = raw_reasons.values() if isinstance(raw_reasons, dict) else raw_reasons
+        unique_reasons = list(dict.fromkeys(str(r) for r in vals if r))
+        if unique_reasons:
+            parts.append(f"udp_reasons={','.join(unique_reasons[:3])}")
     return " ".join(parts) + " | " + verdict(report)
